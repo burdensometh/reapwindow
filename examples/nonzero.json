@@ -1,0 +1,10 @@
+{
+  "name": "partial-demo",
+  "labels": {"team": "demo"},
+  "failure_mode": "continue",
+  "stages": [
+    {"key": "reject", "recipe": {"mode": "emit", "exit_code": 9, "marker": "reject"}},
+    {"key": "after-reject", "depends_on": ["reject"], "recipe": {"mode": "emit"}},
+    {"key": "keep", "recipe": {"mode": "emit", "delay_ms": 150, "marker": "done"}}
+  ]
+}

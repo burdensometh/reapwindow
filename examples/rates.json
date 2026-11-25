@@ -1,0 +1,5 @@
+{
+  "cpu_units_per_ms": 7,
+  "read_units_per_kib": 2,
+  "write_units_per_kib": 5
+}

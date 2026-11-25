@@ -1,0 +1,10 @@
+{
+  "name": "parallel-demo",
+  "parallel": 3,
+  "labels": {"team": "demo", "purpose": "material"},
+  "stages": [
+    {"key": "producer", "recipe": {"mode": "emit", "stdout_bytes": 700, "marker": "alpha"}},
+    {"key": "independent", "recipe": {"mode": "persist", "delay_ms": 250, "write_bytes": 131072, "marker": "disk"}},
+    {"key": "consumer", "depends_on": ["producer"], "input_from": "producer", "recipe": {"mode": "consume"}}
+  ]
+}
