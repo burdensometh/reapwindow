@@ -55,6 +55,8 @@ Recipes accept bounded numeric work parameters. `delay_ms` delays direct work, `
 
 `/output/{stage}/{stream}` serves the retained byte window during execution and from disk after closure. A requested single byte range uses original stream coordinates. It returns 416 when a requested prefix has fallen outside the retained window. Stream length, retained offset, stop metadata and the actual preview are available in the run record. Archived previews have content digests.
 
+The direct process exit time and code are recorded as soon as it is reaped. A descendant that inherits the two streams may still be writing at that point, so the stage drains both pipes until each reaches EOF, bounded by the stage's remaining `timeout_ms` and by run cancellation. A stream that is still open when the window closes is retained as a prefix and marked `partial` (exposed as `X-ReapWindow-Partial` and in the run record, meter, audit and evidence); it is never silently truncated. The shared execution slot is released at process exit, so waiting for a late tail does not hold back other runs.
+
 | Endpoint | Purpose |
 | --- | --- |
 | `POST /v1/runs/{id}/cancel` | Request cancellation of the active run. |

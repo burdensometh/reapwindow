@@ -3,6 +3,7 @@ package control
 import (
 	"fmt"
 	"log"
+	"sync"
 	"syscall"
 	"time"
 
@@ -21,11 +22,13 @@ func (j *job) runReserved(stage stages.Stage, input []byte) stageResult {
 	result := stageResult{key: stage.Key, status: stages.Canceled}
 	select {
 	case j.engine.slots <- struct{}{}:
-		defer func() { <-j.engine.slots }()
 	case <-j.ctx.Done():
 		result.reason = "canceled before worker started"
 		return result
 	}
+	var release sync.Once
+	free := func() { release.Do(func() { <-j.engine.slots }) }
+	defer free()
 	if j.ctx.Err() != nil {
 		result.reason = "canceled before worker started"
 		return result
@@ -49,12 +52,24 @@ func (j *job) runReserved(stage stages.Stage, input []byte) stageResult {
 	}
 	j.markRunning(stage.Key, process, live)
 
-	exit, cause := j.await(stage, process)
+	exit, cause, deadline := j.await(stage, process)
 	j.engine.reapedChildren.Add(1)
+	// Timestamp the reap before any drain so bytes that arrive from an
+	// inherited write end are attributed to the tail window.
+	live.collector.MarkExit(exit.At)
 	result.usage = live.observer.Close(exit)
 	j.markExited(stage.Key, exit)
 
-	result.output = live.collector.Settle(drainGrace)
+	// The direct process has been reaped and its actual exit time and code are
+	// recorded. Release the shared execution slot before waiting for inherited
+	// write ends so other runs can start while this stage drains.
+	free()
+
+	// Collect both streams through the stage's remaining time budget. A stream
+	// that reaches EOF returns immediately; one whose writer outlives the
+	// budget is closed and reported as partial rather than lost.
+	grace := max(time.Until(deadline), drainGrace)
+	result.output = live.collector.Settle(j.ctx, grace)
 	artifact, err := j.engine.ledger.StoreArtifacts(j.admission.ID, stage.Key, result.output)
 	if err != nil {
 		result.status, result.reason = stages.Failed, fmt.Sprintf("archive output: %v", err)
@@ -109,24 +124,25 @@ func disposition(exit launch.Exit, stop stopCause) (stages.Status, string) {
 	return stages.Succeeded, ""
 }
 
-func (j *job) await(stage stages.Stage, p *launch.Child) (launch.Exit, stopCause) {
+func (j *job) await(stage stages.Stage, p *launch.Child) (launch.Exit, stopCause, time.Time) {
 	waited := make(chan launch.Exit, 1)
 	go func() {
 		waited <- p.Wait()
 	}()
 
 	timeout := time.Duration(stage.TimeoutMS) * time.Millisecond
+	deadline := time.Now().Add(timeout)
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
 	case exit := <-waited:
-		return exit, stopCause{}
+		return exit, stopCause{}, deadline
 	case <-timer.C:
 		cause := stopCause{stages.TimedOut, "stage timeout"}
-		return terminate(p, waited), cause
+		return terminate(p, waited), cause, deadline
 	case <-j.ctx.Done():
 		cause := stopCause{stages.Canceled, "run canceled"}
-		return terminate(p, waited), cause
+		return terminate(p, waited), cause, deadline
 	}
 }
 

@@ -109,13 +109,18 @@ type StreamMeter struct {
 	Name       drain.Stream `json:"name"`
 	Bytes      int64        `json:"bytes"`
 	EOF        bool         `json:"eof"`
+	Partial    bool         `json:"partial,omitempty"`
 	Digest     string       `json:"sha256"`
+	TailWaitNS int64        `json:"tail_wait_ns,omitempty"`
 	LastByteAt *time.Time   `json:"last_byte_at,omitempty"`
 	ClosedAt   *time.Time   `json:"closed_at,omitempty"`
 }
 
 func streamMeter(s drain.Snapshot) StreamMeter {
-	m := StreamMeter{Name: s.Stream, Bytes: s.Bytes, EOF: s.EOF, Digest: s.SHA256}
+	m := StreamMeter{
+		Name: s.Stream, Bytes: s.Bytes, EOF: s.EOF, Partial: s.Partial,
+		Digest: s.SHA256, TailWaitNS: s.TailWaitNS,
+	}
 	if !s.LastByteAt.IsZero() {
 		m.LastByteAt = &s.LastByteAt
 	}

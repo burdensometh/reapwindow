@@ -13,11 +13,12 @@ import (
 )
 
 type retainedOutput struct {
-	data   []byte
-	offset int64
-	total  int64
-	eof    bool
-	digest string
+	data    []byte
+	offset  int64
+	total   int64
+	eof     bool
+	partial bool
+	digest  string
 }
 
 func (e *Engine) runOutput(w http.ResponseWriter, r *http.Request) error {
@@ -40,7 +41,7 @@ func (e *Engine) output(id, stage string, stream drain.Stream) (retainedOutput, 
 		if !ok {
 			return retainedOutput{}, errNotFound()
 		}
-		return retainedOutput{data: s.Preview, offset: s.Offset, total: s.Bytes, eof: s.EOF}, nil
+		return retainedOutput{data: s.Preview, offset: s.Offset, total: s.Bytes, eof: s.EOF, partial: s.Partial}, nil
 	}
 
 	r, err := e.ledger.Read(id)
@@ -59,7 +60,7 @@ func (e *Engine) output(id, stage string, stream drain.Stream) (retainedOutput, 
 	s := line.Output.Get(stream)
 	return retainedOutput{
 		data: data, offset: ref.Offset, total: ref.Offset + int64(ref.Length),
-		eof: s.EOF, digest: ref.SHA256,
+		eof: s.EOF, partial: s.Partial, digest: ref.SHA256,
 	}, nil
 }
 
@@ -82,6 +83,7 @@ func (s retainedOutput) writeTo(w http.ResponseWriter, r *http.Request) error {
 	headers.Set("Content-Type", "application/octet-stream")
 	headers.Set("X-ReapWindow-Stream-Bytes", strconv.FormatInt(s.total, 10))
 	headers.Set("X-ReapWindow-EOF", strconv.FormatBool(s.eof))
+	headers.Set("X-ReapWindow-Partial", strconv.FormatBool(s.partial))
 	headers.Set("X-ReapWindow-Offset", strconv.FormatInt(s.offset, 10))
 	var tag string
 	if s.digest != "" {

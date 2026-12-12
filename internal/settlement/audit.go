@@ -34,6 +34,7 @@ type AuditStream struct {
 	ArtifactVerified bool         `json:"artifact_verified"`
 	FullyRepresented bool         `json:"fully_represented"`
 	EOF              bool         `json:"eof"`
+	Partial          bool         `json:"partial,omitempty"`
 }
 
 func (l *Ledger) Audit(id string) (Audit, error) {
@@ -90,7 +91,7 @@ func (r *Audit) checkStream(l *Ledger, line StageLine, stream drain.Stream) {
 	}
 	result := AuditStream{
 		Stage: key, Stream: stream, Bytes: c.Bytes,
-		PreviewOffset: c.Offset, PreviewBytes: len(c.Preview), EOF: c.EOF,
+		PreviewOffset: c.Offset, PreviewBytes: len(c.Preview), EOF: c.EOF, Partial: c.Partial,
 	}
 	result.FullyRepresented = c.EOF && c.Offset == 0 && c.Bytes == int64(len(c.Preview))
 	if !streamMatches(c, a, stream) {

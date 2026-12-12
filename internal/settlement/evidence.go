@@ -40,11 +40,13 @@ type EvidenceStage struct {
 }
 
 type StreamEvidence struct {
-	Name         drain.Stream    `json:"name"`
-	SourceBytes  int64           `json:"source_bytes"`
-	SourceSHA256 string          `json:"source_sha256"`
-	SourceEOF    bool            `json:"source_eof"`
-	Artifact     ArchiveEvidence `json:"artifact"`
+	Name          drain.Stream    `json:"name"`
+	SourceBytes   int64           `json:"source_bytes"`
+	SourceSHA256  string          `json:"source_sha256"`
+	SourceEOF     bool            `json:"source_eof"`
+	SourcePartial bool            `json:"source_partial,omitempty"`
+	TailWaitNS    int64           `json:"tail_wait_ns,omitempty"`
+	Artifact      ArchiveEvidence `json:"artifact"`
 }
 
 type ArchiveEvidence struct {
@@ -110,6 +112,7 @@ func (l *Ledger) ReceiptEvidence(id string) (Evidence, error) {
 			_, err := l.ReadArtifact(id, item.Name, name, ref)
 			item.Streams = append(item.Streams, StreamEvidence{
 				Name: name, SourceBytes: s.Bytes, SourceSHA256: s.SHA256, SourceEOF: s.EOF,
+				SourcePartial: s.Partial, TailWaitNS: s.TailWaitNS,
 				Artifact: ArchiveEvidence{Available: ref.SHA256 != "" && !errors.Is(err, os.ErrNotExist),
 					Verified: err == nil, Artifact: ref},
 			})
