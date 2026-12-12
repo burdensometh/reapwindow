@@ -58,11 +58,12 @@ type Event struct {
 }
 
 type StageLine struct {
-	Outcome  stages.Outcome `json:"outcome"`
-	Usage    usage.Reading  `json:"usage"`
-	Charge   usage.Charge   `json:"charge"`
-	Output   drain.Pair     `json:"output"`
-	Artifact ArtifactPair   `json:"artifact"`
+	Outcome  stages.Outcome  `json:"outcome"`
+	Usage    usage.Reading   `json:"usage"`
+	Charge   usage.Charge    `json:"charge"`
+	Output   drain.Pair      `json:"output"`
+	Artifact ArtifactPair    `json:"artifact"`
+	Material *drain.Material `json:"material,omitempty"`
 }
 
 type Artifact struct {
@@ -123,6 +124,9 @@ func (r Receipt) Validate() error {
 			return err
 		}
 	}
+	if err := r.validateMaterial(); err != nil {
+		return err
+	}
 	for i, event := range r.Events {
 		if event.Seq != uint64(i)+1 || event.At.IsZero() {
 			return fmt.Errorf("receipt %s has invalid event at position %d", r.Admission.ID, i)
@@ -135,6 +139,33 @@ func (r Receipt) Validate() error {
 	}
 	if expected != r.Totals {
 		return fmt.Errorf("receipt %s totals differ from line items", r.Admission.ID)
+	}
+	return nil
+}
+
+func (r Receipt) validateMaterial() error {
+	byKey := make(map[string]StageLine, len(r.Stages))
+	for _, line := range r.Stages {
+		byKey[line.Outcome.Key] = line
+	}
+	for _, line := range r.Stages {
+		out := line.Outcome
+		if out.MaterialFrom == "" {
+			continue
+		}
+		sender, ok := byKey[out.MaterialFrom]
+		if !ok {
+			return fmt.Errorf("receipt %s: %s names unknown material source %s", r.Admission.ID, out.Key, out.MaterialFrom)
+		}
+		// A consumer only carries input bytes when the sender handed it a
+		// complete stream; the sender must then agree on size and digest.
+		if out.InputBytes == 0 {
+			continue
+		}
+		m := sender.Material
+		if m == nil || !m.Deliverable || m.Bytes != int64(out.InputBytes) || m.SHA256 != out.InputSHA256 {
+			return fmt.Errorf("receipt %s: %s input differs from %s material", r.Admission.ID, out.Key, out.MaterialFrom)
+		}
 	}
 	return nil
 }

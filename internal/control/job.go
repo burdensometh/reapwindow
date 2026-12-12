@@ -3,6 +3,7 @@ package control
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"slices"
 	"sync"
@@ -24,6 +25,8 @@ type job struct {
 	graph           *stages.Graph
 	live            map[string]*running
 	lines           map[string]settlement.StageLine
+	materials       map[string]drain.Material
+	materialSources map[string]bool
 	events          []settlement.Event
 	changed         chan struct{}
 	outcomes        chan stageResult
@@ -43,6 +46,7 @@ type stageResult struct {
 	status   stages.Status
 	reason   string
 	output   drain.Pair
+	material drain.Material
 	usage    usage.Reading
 	artifact settlement.ArtifactPair
 }
@@ -52,7 +56,13 @@ func newJob(e *Engine, a settlement.Admission) *job {
 	j := &job{
 		engine: e, admission: a, ctx: ctx, stop: stop, graph: stages.NewGraph(a.Spec),
 		live: make(map[string]*running), lines: make(map[string]settlement.StageLine),
+		materials: make(map[string]drain.Material), materialSources: make(map[string]bool),
 		outcomes: make(chan stageResult, len(a.Spec.Stages)), changed: make(chan struct{}),
+	}
+	for _, stage := range a.Spec.Stages {
+		if stage.InputFrom != "" {
+			j.materialSources[stage.InputFrom] = true
+		}
 	}
 	j.event("", "admitted", "", "")
 	return j
@@ -132,21 +142,45 @@ func (j *job) schedule() {
 
 	ready := j.graph.Ready(j.admission.Spec.Parallel - j.graph.Busy())
 	for _, stage := range ready {
-		input := j.material(stage.InputFrom)
-		if err := j.graph.Start(stage.Key, len(input)); err != nil {
+		input, issue := j.material(stage.InputFrom)
+		if issue != "" {
+			_ = j.graph.SetInputIssue(stage.Key, issue)
+			if err := j.graph.Finish(stage.Key, stages.Failed, issue, time.Now().UTC()); err != nil {
+				log.Printf("run %s: %v", j.admission.ID, err)
+				continue
+			}
+			j.failed = true
+			j.event(stage.Key, "stage_skipped", stages.Failed, issue)
+			continue
+		}
+		if err := j.graph.Start(stage.Key, len(input.Data), input.SHA256); err != nil {
 			log.Printf("run %s: %v", j.admission.ID, err)
 			continue
 		}
 		j.event(stage.Key, "reserved", stages.Starting, "")
-		go j.runStage(stage, input)
+		go j.runStage(stage, input.Data)
 	}
 }
 
-func (j *job) material(key string) []byte {
+// material returns the complete stdout of the named predecessor, or a
+// non-empty issue when that predecessor did not produce a complete, bounded
+// stream. A preview is never substituted for the whole stream.
+func (j *job) material(key string) (drain.Material, string) {
 	if key == "" {
-		return nil
+		return drain.Material{}, ""
 	}
-	return slices.Clone(j.lines[key].Output.Stdout.Preview)
+	m := j.materials[key]
+	if m.Deliverable {
+		// Each recipient owns its copy so concurrent readers of the same
+		// upstream artifact cannot observe shared state.
+		m.Data = slices.Clone(m.Data)
+		return m, ""
+	}
+	reason := m.Reason
+	if reason == "" {
+		reason = "upstream material unavailable"
+	}
+	return drain.Material{}, fmt.Sprintf("input_from %s: %s", key, reason)
 }
 
 func (j *job) complete(result stageResult) {
@@ -159,10 +193,16 @@ func (j *job) complete(result stageResult) {
 	delete(j.live, result.key)
 	outcome, _ := j.graph.State(result.key)
 	charge := j.engine.policies.Current().Price(result.usage)
-	j.lines[result.key] = settlement.StageLine{
+	line := settlement.StageLine{
 		Outcome: outcome, Usage: result.usage, Charge: charge,
 		Output: result.output, Artifact: result.artifact,
 	}
+	if result.material.Captured {
+		m := result.material
+		line.Material = &m
+	}
+	j.lines[result.key] = line
+	j.materials[result.key] = result.material
 
 	if result.status == stages.Failed || result.status == stages.TimedOut {
 		j.failed = true

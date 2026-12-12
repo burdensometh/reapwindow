@@ -19,7 +19,7 @@ func TestRetainedWindowAndCompleteDigest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pair := Collect(launch.Streams{Stdout: a, Stderr: b}, 4)
+	pair := Collect(launch.Streams{Stdout: a, Stderr: b}, 4, 0)
 	defer pair.Close()
 
 	_, err = aw.Write([]byte("ABCDEFGHI"))
@@ -58,5 +58,75 @@ func TestRetainedByteSelection(t *testing.T) {
 		if err != c.err || got.From != c.from || got.Until != c.until {
 			t.Fatalf("%s: got %+v %v", c.query, got, err)
 		}
+	}
+}
+
+func TestMaterialDeliversWholeStreamNotPreview(t *testing.T) {
+	a, aw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, bw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pair := Collect(launch.Streams{Stdout: a, Stderr: b}, 4, 64)
+	defer pair.Close()
+
+	payload := []byte("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+	if _, err := aw.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := aw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := bw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	pair.Settle(time.Second)
+
+	got := pair.Material()
+	want := fmt.Sprintf("%x", sha256.Sum256(payload))
+	if !got.Deliverable || got.Bytes != int64(len(payload)) || got.SHA256 != want || string(got.Data) != string(payload) {
+		t.Fatalf("material should carry the whole stream: %+v", got)
+	}
+	if preview := pair.Snapshot().Stdout; string(preview.Preview) != "6789" || preview.Offset != 32 {
+		t.Fatalf("preview must stay a suffix window: %+v", preview)
+	}
+}
+
+func TestMaterialRejectsOverflow(t *testing.T) {
+	a, aw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, bw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pair := Collect(launch.Streams{Stdout: a, Stderr: b}, 4, 8)
+	defer pair.Close()
+
+	if _, err := aw.Write([]byte("ABCDEFGHIJ")); err != nil {
+		t.Fatal(err)
+	}
+	aw.Close()
+	bw.Close()
+	pair.Settle(time.Second)
+
+	got := pair.Material()
+	if got.Deliverable || !got.Overflow || got.Bytes != 10 || got.Data != nil {
+		t.Fatalf("oversize stream must not be delivered: %+v", got)
+	}
+}
+
+func TestMaterialRequiresCleanEOF(t *testing.T) {
+	c := newCapture(Stdout, 4, 64)
+	c.add([]byte("ABCDEFGH"))
+	c.finish(os.ErrClosed) // reader interrupted, no clean EOF
+
+	got := c.material()
+	if got.Deliverable || got.Reason == "" {
+		t.Fatalf("unclean end must not be delivered: %+v", got)
 	}
 }

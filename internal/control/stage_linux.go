@@ -17,6 +17,17 @@ func (j *job) runStage(stage stages.Stage, input []byte) {
 	j.outcomes <- out
 }
 
+// materialLimit is the number of stdout bytes retained verbatim for
+// dependants. Only stages named in some input_from carry material, so
+// unrelated output is not copied into memory. materialSources is set once
+// before any worker starts and is read-only here.
+func (j *job) materialLimit(key string) int {
+	if j.materialSources[key] {
+		return launch.MaxBytes
+	}
+	return 0
+}
+
 func (j *job) runReserved(stage stages.Stage, input []byte) stageResult {
 	result := stageResult{key: stage.Key, status: stages.Canceled}
 	select {
@@ -45,7 +56,7 @@ func (j *job) runReserved(stage stages.Stage, input []byte) stageResult {
 
 	live := &running{
 		observer:  usage.NewObserver(j.engine.proc, process.PID),
-		collector: drain.Collect(process.Streams, j.engine.conf.PreviewBytes),
+		collector: drain.Collect(process.Streams, j.engine.conf.PreviewBytes, j.materialLimit(stage.Key)),
 	}
 	j.markRunning(stage.Key, process, live)
 
@@ -55,6 +66,7 @@ func (j *job) runReserved(stage stages.Stage, input []byte) stageResult {
 	j.markExited(stage.Key, exit)
 
 	result.output = live.collector.Settle(drainGrace)
+	result.material = live.collector.Material()
 	artifact, err := j.engine.ledger.StoreArtifacts(j.admission.ID, stage.Key, result.output)
 	if err != nil {
 		result.status, result.reason = stages.Failed, fmt.Sprintf("archive output: %v", err)

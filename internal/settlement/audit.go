@@ -47,6 +47,7 @@ func (l *Ledger) Audit(id string) (Audit, error) {
 	}
 	for _, line := range r.Stages {
 		report.checkOutcome(line.Outcome)
+		report.checkMaterial(r.Stages, line)
 		for _, stream := range []drain.Stream{drain.Stdout, drain.Stderr} {
 			report.checkStream(l, line, stream)
 		}
@@ -54,9 +55,41 @@ func (l *Ledger) Audit(id string) (Audit, error) {
 	return report, nil
 }
 
+// checkMaterial verifies that a stage which received an input_from stream
+// was handed a complete artifact whose size and digest match the sender's
+// own material record. Preview bytes are never a valid substitute.
+func (r *Audit) checkMaterial(lines []StageLine, line StageLine) {
+	out := line.Outcome
+	if out.MaterialFrom == "" || out.PID == 0 {
+		return
+	}
+	sender, ok := senderLine(lines, out.MaterialFrom)
+	if !ok {
+		r.find("material_sender_missing", out.Key, "")
+		return
+	}
+	m := sender.Material
+	if m == nil || !m.Deliverable {
+		r.find("material_sender_incomplete", out.Key, "")
+		return
+	}
+	if int64(out.InputBytes) != m.Bytes || out.InputSHA256 != m.SHA256 {
+		r.find("material_bytes_differ_from_sender", out.Key, "")
+	}
+}
+
 func (r *Audit) find(code, stage string, stream drain.Stream) {
 	r.OK = false
 	r.Findings = append(r.Findings, Finding{code, stage, stream})
+}
+
+func senderLine(lines []StageLine, key string) (StageLine, bool) {
+	for _, line := range lines {
+		if line.Outcome.Key == key {
+			return line, true
+		}
+	}
+	return StageLine{}, false
 }
 
 func (r *Audit) checkOutcome(out stages.Outcome) {

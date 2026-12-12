@@ -40,6 +40,22 @@ type Snapshot struct {
 	Error       string    `json:"error,omitempty"`
 }
 
+// Material is the complete stdout of an upstream stage, retained for delivery
+// to dependants that name it in input_from. Data is never serialized.
+type Material struct {
+	Bytes       int64  `json:"bytes"`
+	SHA256      string `json:"sha256"`
+	Limit       int64  `json:"limit,omitempty"`
+	Deliverable bool   `json:"deliverable"`
+	Overflow    bool   `json:"overflow,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+	Data        []byte `json:"-"`
+
+	// Captured reports whether this stage retained material at all. Stages
+	// that no dependant consumes report no material block.
+	Captured bool `json:"-"`
+}
+
 type Pair struct {
 	Stdout Snapshot `json:"stdout"`
 	Stderr Snapshot `json:"stderr"`
@@ -53,17 +69,21 @@ func (p Pair) Get(stream Stream) Snapshot {
 }
 
 type capture struct {
-	mu   sync.Mutex
-	s    Snapshot
-	h    hash.Hash
-	ring buffer
+	mu      sync.Mutex
+	s       Snapshot
+	h       hash.Hash
+	ring    buffer
+	deliver []byte
+	limit   int64
+	over    bool
 }
 
-func newCapture(s Stream, bytes int) *capture {
+func newCapture(s Stream, bytes int, limit int64) *capture {
 	return &capture{
-		s:    Snapshot{Stream: s},
-		h:    sha256.New(),
-		ring: buffer{data: make([]byte, bytes)},
+		s:     Snapshot{Stream: s},
+		h:     sha256.New(),
+		ring:  buffer{data: make([]byte, bytes)},
+		limit: limit,
 	}
 }
 
@@ -79,6 +99,18 @@ func (c *capture) add(p []byte) {
 	c.s.ReadCount++
 	_, _ = c.h.Write(p)
 	c.ring.push(p)
+	if c.limit <= 0 {
+		return
+	}
+	if c.over {
+		return
+	}
+	if int64(len(c.deliver))+int64(len(p)) > c.limit {
+		c.over = true
+		c.deliver = nil
+		return
+	}
+	c.deliver = append(c.deliver, p...)
 }
 
 func (c *capture) finish(err error) {
@@ -105,6 +137,34 @@ func (c *capture) snapshot() Snapshot {
 	return out
 }
 
+// material returns a complete copy of the captured stream when it is within
+// the delivery limit and ended cleanly. A partial or oversized stream yields
+// a not-deliverable result with an explicit reason instead of a preview.
+func (c *capture) material() Material {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	m := Material{Limit: c.limit, Bytes: c.s.Bytes}
+	if c.limit <= 0 {
+		// Capture disabled: this stage carries no material for dependants.
+		return Material{}
+	}
+	m.Captured = true
+	if c.over {
+		m.Overflow = true
+		m.Reason = "upstream stdout exceeds the delivery limit"
+		return m
+	}
+	if !c.s.EOF {
+		m.Reason = "upstream stdout did not reach a clean end of file"
+		return m
+	}
+	m.Deliverable = true
+	m.Data = append([]byte(nil), c.deliver...)
+	sum := sha256.Sum256(m.Data)
+	m.SHA256 = hex.EncodeToString(sum[:])
+	return m
+}
+
 type Collector struct {
 	files  launch.Streams
 	out    *capture
@@ -113,11 +173,14 @@ type Collector struct {
 	stop   sync.Once
 }
 
-func Collect(files launch.Streams, preview int) *Collector {
+// Collect reads both pipes. materialLimit bounds how many stdout bytes are
+// retained verbatim for dependants; zero disables material capture while
+// still keeping the preview window.
+func Collect(files launch.Streams, preview, materialLimit int) *Collector {
 	c := &Collector{
 		files:  files,
-		out:    newCapture(Stdout, preview),
-		stderr: newCapture(Stderr, preview),
+		out:    newCapture(Stdout, preview, int64(materialLimit)),
+		stderr: newCapture(Stderr, preview, 0),
 		done:   make(chan struct{}),
 	}
 	go c.read()
@@ -156,6 +219,11 @@ func readPipe(file *os.File, dst *capture) {
 
 func (c *Collector) Snapshot() Pair {
 	return Pair{Stdout: c.out.snapshot(), Stderr: c.stderr.snapshot()}
+}
+
+// Material returns the complete retained stdout for dependant delivery.
+func (c *Collector) Material() Material {
+	return c.out.material()
 }
 
 func (c *Collector) Done() <-chan struct{} {

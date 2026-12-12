@@ -44,6 +44,8 @@ type Outcome struct {
 	BlockedBy    []string     `json:"blocked_by,omitempty"`
 	MaterialFrom string       `json:"material_from,omitempty"`
 	InputBytes   int          `json:"input_bytes,omitempty"`
+	InputSHA256  string       `json:"input_sha256,omitempty"`
+	InputIssue   string       `json:"input_issue,omitempty"`
 }
 
 type Transition struct {
@@ -143,7 +145,7 @@ func (g *Graph) reserve(key string, to Status) (*Outcome, error) {
 func allowed(from, to Status) bool {
 	switch from {
 	case Pending:
-		return to == Starting || to == Blocked || to == Canceled
+		return to == Starting || to == Blocked || to == Canceled || to == Failed
 	case Starting:
 		return to == Running || to == Failed || to == Canceled
 	case Running:
@@ -155,12 +157,25 @@ func allowed(from, to Status) bool {
 	}
 }
 
-func (g *Graph) Start(key string, inputBytes int) error {
+func (g *Graph) Start(key string, inputBytes int, inputSHA256 string) error {
 	out, err := g.reserve(key, Starting)
 	if err == nil {
 		out.InputBytes = inputBytes
+		out.InputSHA256 = inputSHA256
 	}
 	return err
+}
+
+// SetInputIssue records why material capture could not satisfy a stage's
+// input_from, so a skipped consumer's reason is distinguishable from an
+// ordinary blocked branch.
+func (g *Graph) SetInputIssue(key, issue string) error {
+	idx, ok := g.positions[key]
+	if !ok {
+		return fmt.Errorf("unknown stage %s", key)
+	}
+	g.nodes[idx].outcome.InputIssue = issue
+	return nil
 }
 
 func (g *Graph) MarkRunning(key string, pid int, started time.Time) error {

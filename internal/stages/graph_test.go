@@ -28,7 +28,7 @@ func TestPlanAndFailurePropagation(t *testing.T) {
 		t.Fatalf("unexpected plan: %+v", p)
 	}
 	g := NewGraph(p.Spec)
-	if err := g.Start("load", 0); err != nil {
+	if err := g.Start("load", 0, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := g.Finish("load", Failed, "launch failed", time.Now()); err != nil {
@@ -60,5 +60,41 @@ func TestTimelineUnionsRunningWindows(t *testing.T) {
 	if timeline.PeakProcesses != 2 || timeline.ProcessUnionNS != int64(5*time.Second) ||
 		timeline.ProcessSumNS != int64(7*time.Second) || timeline.Intervals[0].ReadyWaitNS != 0 {
 		t.Fatalf("unexpected timeline: %+v", timeline)
+	}
+}
+
+func TestInputIssueDistinguishesSkippedConsumer(t *testing.T) {
+	spec := Spec{Name: "io", Parallel: 2, Stages: []Stage{
+		{Key: "producer", Recipe: launch.Recipe{Mode: launch.Emit}, TimeoutMS: 100},
+		{Key: "consumer", DependsOn: []string{"producer"}, InputFrom: "producer",
+			Recipe: launch.Recipe{Mode: launch.Consume}, TimeoutMS: 100},
+	}}
+	norm, err := Normalize(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := NewGraph(norm)
+	if err := g.Start("producer", 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.MarkRunning("producer", 42, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.MarkExit("producer", launch.Exit{At: time.Now(), Code: 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Finish("producer", Succeeded, "", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	issue := "input_from producer: upstream stdout exceeds the delivery limit"
+	if err := g.SetInputIssue("consumer", issue); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Finish("consumer", Failed, issue, time.Now()); err != nil {
+		t.Fatalf("a consumer skipped for a delivery issue must close as failed: %v", err)
+	}
+	out, _ := g.State("consumer")
+	if out.Status != Failed || out.InputIssue != issue {
+		t.Fatalf("unexpected consumer outcome: %+v", out)
 	}
 }
