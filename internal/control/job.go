@@ -182,11 +182,21 @@ func (j *job) stageLines(observe bool) []settlement.StageLine {
 	progress := j.graph.Outcomes()
 	lines := make([]settlement.StageLine, 0, len(progress))
 	for _, state := range progress {
-		line := j.lines[state.Key]
+		line, recorded := j.lines[state.Key]
 		line.Outcome = state
-		if live, ok := j.live[state.Key]; ok && observe {
+		switch {
+		case recorded:
+			// Keep the charge sealed when the stage closed, under the policy
+			// then in force. A later policy change must not rewrite it.
+		case observe && j.live[state.Key] != nil:
+			live := j.live[state.Key]
 			line.Usage = live.observer.Read()
 			line.Output = live.collector.Snapshot()
+			line.Charge = j.engine.policies.Current().Price(line.Usage)
+		case state.Status.Terminal():
+			// A terminal stage that this view has no reading for (blocked or
+			// canceled before start) consumed nothing: zero is proven, so the
+			// line is priced complete at zero rather than looking unknown.
 			line.Charge = j.engine.policies.Current().Price(line.Usage)
 		}
 		lines = append(lines, line)

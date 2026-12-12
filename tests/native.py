@@ -17,8 +17,9 @@ SOURCE = Path(__file__).resolve().parents[1]
 
 
 @contextmanager
-def serve(binary, state):
-    proc = subprocess.Popen([str(binary), "serve", "-listen", "127.0.0.1:0", "-state", str(state)],
+def serve(binary, state, poll="30ms"):
+    proc = subprocess.Popen([str(binary), "serve", "-listen", "127.0.0.1:0", "-state", str(state),
+                             "-poll", poll],
                             stdout=subprocess.PIPE)
     try:
         ready, _, _ = select.select([proc.stdout], [], [], 6)
@@ -83,6 +84,81 @@ def close(base, rid):
     raise AssertionError("terminal receipt was not made durable")
 
 
+def evidence_check(binary):
+    """A short stage that exits before its first sample must report unknown I/O.
+
+    The same receipt must stay byte-identical after later samples, and a quote
+    under an old rate must not settle the unobserved write at zero.
+    """
+    with tempfile.TemporaryDirectory(prefix="reapwindow-evidence-") as dirpath:
+        state = Path(dirpath)/"state"
+        # A long poll interval guarantees the stage exits before any sample.
+        with serve(binary, state, poll="8s") as base:
+            spec = {"name": "short-write", "parallel": 1, "stages": [
+                {"key": "w", "recipe": {"mode": "persist", "write_bytes": 5000}}]}
+            rid = request(base, "/v1/runs", spec, method="POST", status=202)[0]["id"]
+            receipt = close(base, rid)
+            stage = line(receipt, "w")
+            assert stage["usage"]["io_origin"] == "unavailable", stage["usage"]
+            assert stage["usage"]["read_basis"] == "unknown", stage["usage"]
+            assert stage["usage"]["write_basis"] == "unknown", stage["usage"]
+            assert stage["usage"]["cpu_origin"] == "wait", stage["usage"]
+            assert stage["usage"]["cpu_basis"] == "observed", stage["usage"]
+            charge = stage["charge"]
+            assert charge["complete"] is False, charge
+            assert sorted(charge["unpriced"]) == ["read", "write"], charge
+            assert charge["cpu_units"] > 0 and charge["total_units"] == charge["cpu_units"], charge
+            assert receipt["totals"]["complete"] is False, receipt["totals"]
+            assert receipt["totals"]["unknown_io_readings"] == 1, receipt["totals"]
+
+            before = read(base, f"/v1/receipts/{rid}")
+            for _ in range(3):
+                request(base, f"/v1/runs/{rid}/sample", method="POST")
+            after = read(base, f"/v1/receipts/{rid}")
+            assert before == after, "sealed receipt changed after a later sample"
+
+            quote = read(base, f"/v1/runs/{rid}/quote?version=1")
+            assert quote["complete"] is False, quote
+            assert quote["stages"][0]["quoted"]["write_units"] == 0, quote
+            assert quote["stages"][0]["quoted"]["cpu_units"] > 0, quote
+
+            audit = read(base, f"/v1/receipts/{rid}/audit")
+            assert audit["ok"] is True and audit["usage_complete"] is False, audit
+            assert audit["unpriced_components"] == 2, audit
+
+            meter = read(base, f"/v1/runs/{rid}/meter")["stages"][0]["io"]
+            assert meter["read_basis"] == "unknown" and meter["write_basis"] == "unknown", meter
+            assert meter["wait_blocks_out"] >= 0, meter
+
+        # A canceled run and a sampled stage explain the same evidence boundary.
+        with serve(binary, state, poll="30ms") as base:
+            # A stage that is sampled while alive proves zero, not unknown.
+            calm = {"name": "sampled-zero", "parallel": 1, "stages": [
+                {"key": "q", "recipe": {"mode": "emit", "delay_ms": 300, "stdout_bytes": 32}}]}
+            calm_id = request(base, "/v1/runs", calm, method="POST", status=202)[0]["id"]
+            calm_receipt = close(base, calm_id)
+            calm_line = line(calm_receipt, "q")
+            assert calm_line["usage"]["write_basis"] == "zero", calm_line["usage"]
+            assert calm_line["charge"]["complete"] is True, calm_line["charge"]
+
+            slow = {"name": "cancel-write", "parallel": 1, "stages": [
+                {"key": "w", "recipe": {"mode": "persist", "delay_ms": 3000, "write_bytes": 8192}}]}
+            rid = request(base, "/v1/runs", slow, method="POST", status=202)[0]["id"]
+            time.sleep(.1)
+            request(base, f"/v1/runs/{rid}/cancel", method="POST", status=202)
+            receipt = close(base, rid)
+            assert receipt["status"] == "canceled", receipt["status"]
+            stage = line(receipt, "w")
+            assert stage["outcome"]["status"] == "canceled", stage["outcome"]
+            assert stage["usage"]["cpu_basis"] == "observed", stage["usage"]
+            for key in ("read_basis", "write_basis"):
+                assert stage["usage"][key] in ("zero", "unknown"), stage["usage"]
+            audit = read(base, f"/v1/receipts/{rid}/audit")
+            assert "usage_complete" in audit and audit["ok"] is True, audit
+            assert read(base, f"/v1/runs/{rid}/quote")["stages"][0]["stage"] == "w"
+        print("REAPWINDOW_EVIDENCE_BOUNDARY_OK", flush=True)
+
+
 def smoke(binary):
     with tempfile.TemporaryDirectory(prefix="reapwindow-native-") as dirpath:
         state = Path(dirpath)/"state"
@@ -145,4 +221,6 @@ def smoke(binary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", required=True, type=Path)
-    smoke(parser.parse_args().binary.resolve(strict=True))
+    binary = parser.parse_args().binary.resolve(strict=True)
+    smoke(binary)
+    evidence_check(binary)

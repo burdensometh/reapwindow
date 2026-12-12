@@ -44,6 +44,9 @@ type DifferingUsage struct {
 	Read   Increase `json:"read_bytes"`
 	Write  Increase `json:"write_bytes"`
 	Charge Increase `json:"charge_units"`
+	// Unknown counts components that could not be compared because an
+	// observation was never captured on one side.
+	Unknown int `json:"unknown_components"`
 }
 
 type Increase struct {
@@ -87,10 +90,6 @@ func Compare(left, right Receipt) CompareReport {
 }
 
 func compareStage(left, right StageLine) StageDifference {
-	var a, b usage.Totals
-	a.Apply(left.Usage, left.Charge)
-	b.Apply(right.Usage, right.Charge)
-
 	return StageDifference{
 		Stage: left.Outcome.Key, Match: "both",
 		LeftState: left.Outcome.Status, RightState: right.Outcome.Status,
@@ -98,8 +97,38 @@ func compareStage(left, right StageLine) StageDifference {
 		SamePolicy:          left.Charge.PolicyVersion == right.Charge.PolicyVersion,
 		Stdout:              compareStreams(left.Output.Stdout, right.Output.Stdout),
 		Stderr:              compareStreams(left.Output.Stderr, right.Output.Stderr),
-		Usage:               compareTotals(a, b),
+		Usage:               compareReadings(left.Usage, left.Charge, right.Usage, right.Charge),
 	}
+}
+
+// compareReadings compares two lines component by component using the evidence
+// basis. A component is comparable only when both sides observed it; unknown
+// evidence is counted instead of being reported as an equal zero.
+func compareReadings(left usage.Reading, leftCharge usage.Charge, right usage.Reading, rightCharge usage.Charge) DifferingUsage {
+	lcpu, lread, lwrite := leftCharge.Evidence(left)
+	rcpu, rread, rwrite := rightCharge.Evidence(right)
+
+	result := DifferingUsage{}
+	if lcpu.Known() && rcpu.Known() {
+		result.CPU = compareUnsigned(left.UserNS+left.SystemNS, right.UserNS+right.SystemNS, true)
+	} else {
+		result.Unknown++
+	}
+	if lread.Known() && rread.Known() {
+		result.Read = compareUnsigned(left.ReadBytes, right.ReadBytes, true)
+	} else {
+		result.Unknown++
+	}
+	if lwrite.Known() && rwrite.Known() {
+		result.Write = compareUnsigned(left.WriteBytes, right.WriteBytes, true)
+	} else {
+		result.Unknown++
+	}
+	// Charges are comparable only when both sides are complete; otherwise the
+	// numeric difference would be a settled zero that neither side observed.
+	chargeComparable := leftCharge.Complete && rightCharge.Complete && result.Unknown == 0
+	result.Charge = compareUnsigned(leftCharge.Total, rightCharge.Total, chargeComparable)
+	return result
 }
 
 func sameWait(a, b stages.Outcome) bool {
@@ -121,14 +150,21 @@ func compareStreams(a, b drain.Snapshot) StreamDifference {
 }
 
 func compareTotals(a, b usage.Totals) DifferingUsage {
+	// CPU evidence is separate from byte evidence: keep the historical test
+	// that both sides observed CPU for each reading.
 	hasCPU := a.WithCPU > 0 && a.WithCPU == b.WithCPU
-	hasIO := a.WithIO > 0 && a.WithIO == b.WithIO
-	return DifferingUsage{
+	// Byte and charge totals are comparable only when every component on both
+	// sides was priced. Unknown evidence leaves them open, not settled at zero.
+	ioKnown := a.Complete && b.Complete && a.UnknownIO == 0 && b.UnknownIO == 0
+	chargeKnown := a.Complete && b.Complete
+	result := DifferingUsage{
 		CPU:    compareUnsigned(a.UserNS+a.SystemNS, b.UserNS+b.SystemNS, hasCPU),
-		Read:   compareUnsigned(a.ReadBytes, b.ReadBytes, hasIO),
-		Write:  compareUnsigned(a.WriteBytes, b.WriteBytes, hasIO),
-		Charge: compareUnsigned(a.ChargedUnits, b.ChargedUnits, true),
+		Read:   compareUnsigned(a.ReadBytes, b.ReadBytes, ioKnown),
+		Write:  compareUnsigned(a.WriteBytes, b.WriteBytes, ioKnown),
+		Charge: compareUnsigned(a.ChargedUnits, b.ChargedUnits, chargeKnown),
 	}
+	result.Unknown = int(a.Unpriced + b.Unpriced)
+	return result
 }
 
 func compareUnsigned(a, b uint64, comparable bool) Increase {

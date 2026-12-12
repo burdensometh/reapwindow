@@ -53,6 +53,14 @@ Recipes accept bounded numeric work parameters. `delay_ms` delays direct work, `
 
 `/v1/runs/{id}` exposes outcome, observation, charge and capture lines. `/processes` surveys groups belonging to the currently observable run. `POST /sample` collects an immediate sample and includes a sweep receipt. `/timeline` shows direct-process and post-exit periods with overlap. `/meter` shows which fields originated in proc sampling or wait usage. The units differ. Kernel block counts are separate from byte counters, and unavailable readings have an explicit origin. `/events?after=N&wait_ms=250` waits briefly for changes and uses a run-local sequence number.
 
+### Evidence basis for usage
+
+Each reading and charge reports a basis per component: `observed`, `zero`, or `unknown`. `observed` bytes were read from a live proc sample; `zero` is a sampled counter proven to be zero; `unknown` means no sample ever captured the counter. A stage that exits before its first proc sample keeps `unknown` read and write bytes even when the exit rusage recorded kernel blocks, because block counts are a different unit and a zero byte count would misstate the evidence.
+
+CPU always uses the wait rusage, so `cpu_basis` is normally `observed` even for an unsampled stage. A charge with any unknown component sets `complete: false` and lists the component names in `unpriced`; the units for the computable components remain present and can be audited on their own. `total_units` is the sum of the components that *were* priced, never a settled zero for an unpriced one. Run totals aggregate this as `complete`, `unpriced_components` and `unknown_io_readings`.
+
+The same boundary applies to a receipt whether the run ended normally or was canceled. A closed receipt is immutable: later `/sample` calls or read endpoints cannot revise its sealed readings. `/v1/runs/{id}/quote`, `/compare` and the receipt `audit` and `evidence` endpoints report the same basis, so an old-rate re-quote marks affected I/O unpriced instead of claiming a settled zero. The audit stays `ok` while `usage_complete` is false: recording uncertainty is correct evidence, not corruption.
+
 `/output/{stage}/{stream}` serves the retained byte window during execution and from disk after closure. A requested single byte range uses original stream coordinates. It returns 416 when a requested prefix has fallen outside the retained window. Stream length, retained offset, stop metadata and the actual preview are available in the run record. Archived previews have content digests.
 
 | Endpoint | Purpose |

@@ -116,6 +116,9 @@ func (r Receipt) Validate() error {
 		if stage.Outcome.Key != r.Admission.Spec.Stages[i].Key || !stage.Outcome.Status.Terminal() {
 			return fmt.Errorf("receipt %s has invalid outcome at position %d", r.Admission.ID, i)
 		}
+		if err := validateCharge(stage); err != nil {
+			return fmt.Errorf("receipt %s stage %s: %w", r.Admission.ID, stage.Outcome.Key, err)
+		}
 		if err := validateArtifact(stage.Artifact.Stdout); err != nil {
 			return err
 		}
@@ -133,10 +136,21 @@ func (r Receipt) Validate() error {
 	for _, line := range r.Stages {
 		expected.Apply(line.Usage, line.Charge)
 	}
-	if expected != r.Totals {
+	if !totalsMatch(expected, r.Totals) {
 		return fmt.Errorf("receipt %s totals differ from line items", r.Admission.ID)
 	}
 	return nil
+}
+
+// totalsMatch compares a receipt's totals with the sum of its lines. Records
+// written before the evidence aggregates existed carry no Complete/UnknownIO
+// signal; their classic fields still have to agree, but the new aggregates are
+// not compared against a value that was never stored.
+func totalsMatch(expected, stored usage.Totals) bool {
+	if !stored.Complete && stored.Unpriced == 0 && stored.UnknownIO == 0 {
+		expected.Complete, expected.Unpriced, expected.UnknownIO = stored.Complete, stored.Unpriced, stored.UnknownIO
+	}
+	return expected == stored
 }
 
 func validateArtifact(a Artifact) error {
@@ -148,6 +162,63 @@ func validateArtifact(a Artifact) error {
 		return fmt.Errorf("invalid preview artifact")
 	}
 	return nil
+}
+
+// validateCharge checks that a line's stored charge agrees with its reading's
+// evidence basis: unknown components are never presented as settled units, and
+// computable components keep their units even when the whole charge is open.
+// Receipts sealed before basis fields existed are accepted as recorded; their
+// Classic flag is derived from the absence of a stored basis.
+func validateCharge(line StageLine) error {
+	if !chargeRecorded(line.Charge) {
+		// Legacy line: the basis was inferred from origin. Unknown I/O may have
+		// been settled at zero by the old code, so only the arithmetic is
+		// enforced here, not the evidence rule that did not exist yet.
+		if line.Charge.Total != usage.Sum(line.Charge.CPUUnits, line.Charge.ReadUnits, line.Charge.WriteUnits) {
+			return fmt.Errorf("charge total does not sum its components")
+		}
+		return nil
+	}
+	cpu, read, write := line.Charge.Evidence(line.Usage)
+	bases := []struct {
+		name  string
+		basis usage.Basis
+		units uint64
+	}{
+		{"cpu", cpu, line.Charge.CPUUnits},
+		{"read", read, line.Charge.ReadUnits},
+		{"write", write, line.Charge.WriteUnits},
+	}
+	unpriced := make(map[string]bool, len(line.Charge.Unpriced))
+	for _, name := range line.Charge.Unpriced {
+		unpriced[name] = true
+	}
+	for _, item := range bases {
+		if !item.basis.Known() && !unpriced[item.name] {
+			return fmt.Errorf("unknown %s is not marked unpriced", item.name)
+		}
+		if !item.basis.Known() && item.units != 0 {
+			return fmt.Errorf("unknown %s is priced as %d units", item.name, item.units)
+		}
+		if item.basis.Known() && unpriced[item.name] {
+			return fmt.Errorf("%s is priced but marked unpriced", item.name)
+		}
+	}
+	complete := len(line.Charge.Unpriced) == 0
+	if line.Charge.Complete != complete {
+		return fmt.Errorf("charge completeness disagrees with unpriced components")
+	}
+	if line.Charge.Total != usage.Sum(line.Charge.CPUUnits, line.Charge.ReadUnits, line.Charge.WriteUnits) {
+		return fmt.Errorf("charge total does not sum its components")
+	}
+	return nil
+}
+
+// chargeRecorded reports whether a charge carries the evidence metadata added
+// with the tri-state model. A stored basis, unpriced list or Complete flag is
+// only produced by the new code, so any of them marks a current record.
+func chargeRecorded(c usage.Charge) bool {
+	return c.CPUBasis != "" || c.ReadBasis != "" || c.WriteBasis != "" || c.Complete || len(c.Unpriced) > 0
 }
 
 func (r Receipt) Stage(key string) (StageLine, bool) {

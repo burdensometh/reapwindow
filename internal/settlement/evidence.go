@@ -7,10 +7,12 @@ import (
 	"errors"
 	"io"
 	"os"
+	"slices"
 	"time"
 
 	"reapwindow/internal/drain"
 	"reapwindow/internal/stages"
+	"reapwindow/internal/usage"
 )
 
 type Evidence struct {
@@ -34,7 +36,12 @@ type EvidenceStage struct {
 	ExitCode          *int             `json:"exit_code,omitempty"`
 	ExitSignal        string           `json:"exit_signal,omitempty"`
 	CPUOrigin         string           `json:"cpu_origin,omitempty"`
+	CPUBasis          usage.Basis      `json:"cpu_basis,omitempty"`
 	IOOrigin          string           `json:"io_origin,omitempty"`
+	ReadBasis         usage.Basis      `json:"read_basis,omitempty"`
+	WriteBasis        usage.Basis      `json:"write_basis,omitempty"`
+	ChargeComplete    bool             `json:"charge_complete"`
+	Unpriced          []string         `json:"unpriced,omitempty"`
 	SampledStartTicks uint64           `json:"sampled_start_ticks,omitempty"`
 	Streams           []StreamEvidence `json:"streams"`
 }
@@ -92,9 +99,12 @@ func (l *Ledger) ReceiptEvidence(id string) (Evidence, error) {
 		result.LastEvent = &receipt.Events[len(receipt.Events)-1]
 	}
 	for _, line := range receipt.Stages {
+		cpuBasis, readBasis, writeBasis := line.Charge.Evidence(line.Usage)
 		item := EvidenceStage{
 			Name: line.Outcome.Key, State: line.Outcome.Status, PID: line.Outcome.PID,
-			CPUOrigin: line.Usage.CPUOrigin, IOOrigin: line.Usage.IOOrigin,
+			CPUOrigin: line.Usage.CPUOrigin, CPUBasis: cpuBasis,
+			IOOrigin: line.Usage.IOOrigin, ReadBasis: readBasis, WriteBasis: writeBasis,
+			ChargeComplete: line.Charge.Complete, Unpriced: slices.Clone(line.Charge.Unpriced),
 			SampledStartTicks: line.Usage.Identity.StartTicks, Streams: make([]StreamEvidence, 0, 2),
 		}
 		if line.Outcome.Exit != nil {

@@ -89,17 +89,57 @@ type Charge struct {
 	ReadUnits     uint64 `json:"read_units"`
 	WriteUnits    uint64 `json:"write_units"`
 	Total         uint64 `json:"total_units"`
+	CPUBasis      Basis  `json:"cpu_basis,omitempty"`
+	ReadBasis     Basis  `json:"read_basis,omitempty"`
+	WriteBasis    Basis  `json:"write_basis,omitempty"`
+	// Complete is false when any component could not be priced. Units for the
+	// computable components are still present and can be audited on their own,
+	// but Total is not a settled charge.
+	Complete bool `json:"complete"`
+	// Unpriced names the components whose evidence is unknown.
+	Unpriced []string `json:"unpriced,omitempty"`
+}
+
+// Evidence returns the basis of each charge component, falling back to the
+// observation that produced the reading when a record predates basis fields.
+func (c Charge) Evidence(r Reading) (cpu, read, write Basis) {
+	cpu, read, write = r.Evidence()
+	if c.CPUBasis != "" {
+		cpu = c.CPUBasis
+	}
+	if c.ReadBasis != "" {
+		read = c.ReadBasis
+	}
+	if c.WriteBasis != "" {
+		write = c.WriteBasis
+	}
+	return cpu, read, write
 }
 
 func (p Policy) Price(r Reading) Charge {
-	cpu := scale(sum(r.UserNS, r.SystemNS), p.Rates.CPUMilliPerMS, uint64(time.Millisecond))
-	read := scale(r.ReadBytes, p.Rates.ReadMilliPerKiB, 1024)
-	write := scale(r.WriteBytes, p.Rates.WriteMilliPerKiB, 1024)
-	return Charge{
+	cpuBasis, readBasis, writeBasis := r.Evidence()
+	charge := Charge{
 		PolicyVersion: p.Version,
-		CPUUnits:      cpu, ReadUnits: read, WriteUnits: write,
-		Total: sum(sum(cpu, read), write),
+		CPUBasis:      cpuBasis, ReadBasis: readBasis, WriteBasis: writeBasis,
 	}
+	if cpuBasis.Known() {
+		charge.CPUUnits = scale(sum(r.UserNS, r.SystemNS), p.Rates.CPUMilliPerMS, uint64(time.Millisecond))
+	} else {
+		charge.Unpriced = append(charge.Unpriced, "cpu")
+	}
+	if readBasis.Known() {
+		charge.ReadUnits = scale(r.ReadBytes, p.Rates.ReadMilliPerKiB, 1024)
+	} else {
+		charge.Unpriced = append(charge.Unpriced, "read")
+	}
+	if writeBasis.Known() {
+		charge.WriteUnits = scale(r.WriteBytes, p.Rates.WriteMilliPerKiB, 1024)
+	} else {
+		charge.Unpriced = append(charge.Unpriced, "write")
+	}
+	charge.Complete = len(charge.Unpriced) == 0
+	charge.Total = Sum(charge.CPUUnits, charge.ReadUnits, charge.WriteUnits)
+	return charge
 }
 
 func scale(n, rate, unit uint64) uint64 {
@@ -117,6 +157,15 @@ func sum(a, b uint64) uint64 {
 	return a + b
 }
 
+// Sum adds component units with saturating overflow handling.
+func Sum(values ...uint64) uint64 {
+	var total uint64
+	for _, v := range values {
+		total = sum(total, v)
+	}
+	return total
+}
+
 type Totals struct {
 	UserNS        uint64 `json:"user_ns"`
 	SystemNS      uint64 `json:"system_ns"`
@@ -127,6 +176,12 @@ type Totals struct {
 	WithCPU       uint64 `json:"with_cpu"`
 	WithIO        uint64 `json:"with_io"`
 	FinalReadings uint64 `json:"final_readings"`
+	// Complete is true only when every reading's charge could be priced.
+	Complete bool `json:"complete"`
+	// Unpriced counts charge components whose evidence was unknown.
+	Unpriced uint64 `json:"unpriced_components"`
+	// UnknownIO counts readings whose read or write bytes were never observed.
+	UnknownIO uint64 `json:"unknown_io_readings"`
 }
 
 func (t *Totals) Apply(r Reading, c Charge) {
@@ -145,6 +200,14 @@ func (t *Totals) Apply(r Reading, c Charge) {
 	if r.Final {
 		t.FinalReadings++
 	}
+	_, readBasis, writeBasis := c.Evidence(r)
+	if !readBasis.Known() || !writeBasis.Known() {
+		t.UnknownIO++
+	}
+	if n := len(c.Unpriced); n > 0 {
+		t.Unpriced = sum(t.Unpriced, uint64(n))
+	}
+	t.Complete = t.Unpriced == 0
 }
 
 func (t *Totals) Merge(b Totals) {
@@ -157,4 +220,7 @@ func (t *Totals) Merge(b Totals) {
 	t.WithCPU = sum(t.WithCPU, b.WithCPU)
 	t.WithIO = sum(t.WithIO, b.WithIO)
 	t.FinalReadings = sum(t.FinalReadings, b.FinalReadings)
+	t.Unpriced = sum(t.Unpriced, b.Unpriced)
+	t.UnknownIO = sum(t.UnknownIO, b.UnknownIO)
+	t.Complete = t.Unpriced == 0
 }

@@ -174,8 +174,11 @@ type Quote struct {
 	ID      string       `json:"id"`
 	Policy  usage.Policy `json:"policy"`
 	Durable bool         `json:"durable"`
-	Stages  []StageQuote `json:"stages"`
-	Totals  usage.Totals `json:"totals"`
+	// Complete is false when any stage has an unobserved component; the
+	// quote then reports units for what it can compute, not a settled total.
+	Complete bool         `json:"complete"`
+	Stages   []StageQuote `json:"stages"`
+	Totals   usage.Totals `json:"totals"`
 }
 
 func (e *Engine) quote(w http.ResponseWriter, r *http.Request) error {
@@ -203,6 +206,7 @@ func (e *Engine) quote(w http.ResponseWriter, r *http.Request) error {
 		q.Stages = append(q.Stages, StageQuote{line.Outcome.Key, line.Charge, price})
 		q.Totals.Apply(line.Usage, price)
 	}
+	q.Complete = q.Totals.Complete
 	return render(w, http.StatusOK, q)
 }
 

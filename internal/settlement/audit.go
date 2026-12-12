@@ -9,6 +9,7 @@ import (
 
 	"reapwindow/internal/drain"
 	"reapwindow/internal/stages"
+	"reapwindow/internal/usage"
 )
 
 type Audit struct {
@@ -17,6 +18,10 @@ type Audit struct {
 	Stages   int           `json:"stages"`
 	Streams  []AuditStream `json:"streams"`
 	Findings []Finding     `json:"findings"`
+	// UsageComplete is false when a closed stage priced an unknown component.
+	// The audit stays OK: recording uncertainty is correct, not corruption.
+	UsageComplete bool `json:"usage_complete"`
+	Unpriced      int  `json:"unpriced_components"`
 }
 
 type Finding struct {
@@ -42,16 +47,32 @@ func (l *Ledger) Audit(id string) (Audit, error) {
 		return Audit{}, err
 	}
 	report := Audit{
-		ID: id, Stages: len(r.Stages), OK: true,
+		ID: id, Stages: len(r.Stages), OK: true, UsageComplete: true,
 		Streams: make([]AuditStream, 0, 2*len(r.Stages)), Findings: make([]Finding, 0),
 	}
 	for _, line := range r.Stages {
 		report.checkOutcome(line.Outcome)
+		report.checkUsage(line)
 		for _, stream := range []drain.Stream{drain.Stdout, drain.Stderr} {
 			report.checkStream(l, line, stream)
 		}
 	}
 	return report, nil
+}
+
+func (r *Audit) checkUsage(line StageLine) {
+	cpu, read, write := line.Charge.Evidence(line.Usage)
+	unknown := 0
+	for _, basis := range []usage.Basis{cpu, read, write} {
+		if !basis.Known() {
+			unknown++
+		}
+	}
+	if unknown == 0 && line.Charge.Complete {
+		return
+	}
+	r.UsageComplete = false
+	r.Unpriced += unknown
 }
 
 func (r *Audit) find(code, stage string, stream drain.Stream) {

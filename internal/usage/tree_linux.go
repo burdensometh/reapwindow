@@ -109,6 +109,8 @@ type IOState struct {
 	Origin            string     `json:"origin"`
 	ReadBytes         uint64     `json:"read_bytes"`
 	WriteBytes        uint64     `json:"write_bytes"`
+	ReadBasis         Basis      `json:"read_basis"`
+	WriteBasis        Basis      `json:"write_basis"`
 	CharactersRead    uint64     `json:"rchar"`
 	CharactersWritten uint64     `json:"wchar"`
 	ReadCalls         uint64     `json:"syscr"`
@@ -118,9 +120,11 @@ type IOState struct {
 }
 
 func (r Reading) ExplainIO() IOState {
+	_, read, write := r.Evidence()
 	result := IOState{
 		PID: r.Identity.PID, Origin: r.IOOrigin,
 		ReadBytes: r.ReadBytes, WriteBytes: r.WriteBytes,
+		ReadBasis: read, WriteBasis: write,
 		WaitBlocksIn: r.BlockIn, WaitBlocksOut: r.BlockOut,
 	}
 	if r.Last != nil && r.Last.IO != nil {
