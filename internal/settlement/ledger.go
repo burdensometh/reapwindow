@@ -276,7 +276,11 @@ func (l *Ledger) Recover() (int, error) {
 		return 0, err
 	}
 	for i, a := range open {
-		r := Recovered(a, time.Now().UTC())
+		now := time.Now().UTC()
+		r, err := l.recoverOne(a, now)
+		if err != nil {
+			return i, err
+		}
 		if err := l.Publish(r); err != nil {
 			return i, err
 		}
@@ -285,4 +289,16 @@ func (l *Ledger) Recover() (int, error) {
 		}
 	}
 	return len(open), nil
+}
+
+func (l *Ledger) recoverOne(a Admission, now time.Time) (Receipt, error) {
+	checkpoint, err := l.LoadProgress(a.ID)
+	switch {
+	case err == nil:
+		return RecoveredFromCheckpoint(a, checkpoint, now), nil
+	case errors.Is(err, os.ErrNotExist):
+		return Recovered(a, now), nil
+	default:
+		return Receipt{}, err
+	}
 }

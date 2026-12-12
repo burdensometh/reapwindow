@@ -21,13 +21,40 @@ func (j *job) runReserved(stage stages.Stage, input []byte) stageResult {
 	result := stageResult{key: stage.Key, status: stages.Canceled}
 	select {
 	case j.engine.slots <- struct{}{}:
+		// A slot and the stop gate can become ready in the same wakeup; select
+		// may choose either branch, so re-check under both gates before using
+		// the slot. Releasing it here keeps the shared capacity honest.
+		if j.ctx.Err() != nil || j.failFast() && j.schedulingStopped() {
+			<-j.engine.slots
+			if j.ctx.Err() != nil {
+				result.reason = "canceled before worker started"
+			} else {
+				result.reason = canceledByFailure
+			}
+			return result
+		}
 		defer func() { <-j.engine.slots }()
 	case <-j.ctx.Done():
 		result.reason = "canceled before worker started"
 		return result
+	case <-j.stopGate:
+		// Fail-fast stopped scheduling while this reserved stage was still
+		// waiting for a shared execution slot: never launch its worker.
+		result.reason = canceledByFailure
+		return result
 	}
 	if j.ctx.Err() != nil {
 		result.reason = "canceled before worker started"
+		return result
+	}
+	// Authoritative check under the job lock: the scheduler may have marked
+	// this reservation canceled while the goroutine was acquiring the slot.
+	if !j.stillReserved(stage.Key) {
+		if j.ctx.Err() != nil {
+			result.reason = "run canceled"
+		} else {
+			result.reason = canceledByFailure
+		}
 		return result
 	}
 
@@ -47,7 +74,24 @@ func (j *job) runReserved(stage stages.Stage, input []byte) stageResult {
 		observer:  usage.NewObserver(j.engine.proc, process.PID),
 		collector: drain.Collect(process.Streams, j.engine.conf.PreviewBytes),
 	}
-	j.markRunning(stage.Key, process, live)
+	if err := j.markRunning(stage.Key, process, live); err != nil {
+		// The reservation was canceled in the gap between launch and
+		// MarkRunning. Terminate and reap the process group immediately so it
+		// cannot keep consuming a shared slot; the graph already holds the
+		// authoritative skipped outcome and will drop this result.
+		waited := make(chan launch.Exit, 1)
+		go func() { waited <- process.Wait() }()
+		exit := terminate(process, waited)
+		j.engine.reapedChildren.Add(1)
+		live.observer.Close(exit)
+		live.collector.Settle(drainGrace)
+		if j.ctx.Err() != nil {
+			result.reason = "run canceled"
+		} else {
+			result.reason = canceledByFailure
+		}
+		return result
+	}
 
 	exit, cause := j.await(stage, process)
 	j.engine.reapedChildren.Add(1)
@@ -65,16 +109,16 @@ func (j *job) runReserved(stage stages.Stage, input []byte) stageResult {
 	return result
 }
 
-func (j *job) markRunning(key string, p *launch.Child, live *running) {
+func (j *job) markRunning(key string, p *launch.Child, live *running) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 
 	if err := j.graph.MarkRunning(key, p.PID, p.Started); err != nil {
-		log.Printf("run %s: %v", j.admission.ID, err)
-		return
+		return err
 	}
 	j.live[key] = live
 	j.event(key, "process_started", stages.Running, "")
+	return nil
 }
 
 func (j *job) markExited(key string, exit launch.Exit) {

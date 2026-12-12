@@ -89,6 +89,10 @@ type Checkpoint struct {
 	At      time.Time   `json:"at"`
 	Stages  []StageLine `json:"stages"`
 	Events  []Event     `json:"events"`
+	// FirstFailureStage identifies the earliest failed or timed-out stage
+	// observed while the run was live. Empty until such a failure exists.
+	FirstFailureStage string    `json:"first_failure_stage,omitempty"`
+	FirstFailureAt    time.Time `json:"first_failure_at,omitempty"`
 }
 
 type Receipt struct {
@@ -100,6 +104,11 @@ type Receipt struct {
 	Stages        []StageLine   `json:"stages"`
 	Events        []Event       `json:"events"`
 	Totals        usage.Totals  `json:"totals"`
+	// FirstFailureStage records which stage failed first even when several
+	// parallel stages failed in the same window. It survives restart through
+	// the durable checkpoint.
+	FirstFailureStage string    `json:"first_failure_stage,omitempty"`
+	FirstFailureAt    time.Time `json:"first_failure_at,omitempty"`
 }
 
 func (r Receipt) Validate() error {
@@ -176,6 +185,61 @@ func Recovered(admission Admission, now time.Time) Receipt {
 		Status: stages.Interrupted, FinishedAt: now, PolicyVersion: admission.PolicyAtAdmission,
 		Events: []Event{{Seq: 1, Kind: "recovered", At: now, Status: stages.Interrupted}},
 	}
+}
+
+// RecoveredFromCheckpoint rebuilds a terminal receipt from the last durable
+// checkpoint. Stage lines already settled before the stop keep their exit
+// status, wait usage and retained output; stages that had not reached a
+// terminal state are marked interrupted, with the reason they never finished.
+// The original event order (and therefore the ordering of near-simultaneous
+// parallel failures) is preserved and re-sequenced.
+func RecoveredFromCheckpoint(admission Admission, p Checkpoint, now time.Time) Receipt {
+	byKey := make(map[string]StageLine, len(p.Stages))
+	for _, line := range p.Stages {
+		byKey[line.Outcome.Key] = line
+	}
+	lines := make([]StageLine, 0, len(admission.Spec.Stages))
+	var totals usage.Totals
+	for _, spec := range admission.Spec.Stages {
+		line, ok := byKey[spec.Key]
+		if !ok || !line.Outcome.Status.Terminal() {
+			line = StageLine{Outcome: stages.Outcome{
+				Key: spec.Key, Status: stages.Interrupted, FinishedAt: now,
+				Reason:       "service stopped before stage settled",
+				MaterialFrom: spec.InputFrom,
+			}}
+		} else if line.Outcome.MaterialFrom == "" {
+			line.Outcome.MaterialFrom = spec.InputFrom
+		}
+		lines = append(lines, line)
+		totals.Apply(line.Usage, line.Charge)
+	}
+
+	events := make([]Event, 0, len(p.Events)+1)
+	for _, event := range p.Events {
+		event.Seq = uint64(len(events) + 1)
+		events = append(events, event)
+	}
+	events = append(events, Event{
+		Seq: uint64(len(events) + 1), At: now, Kind: "recovered",
+		Status: stages.Interrupted,
+		Detail: "service restarted; unsettled stages marked interrupted",
+	})
+
+	return Receipt{
+		Version: Version, Admission: admission, Stages: lines,
+		Status: stages.Result(outcomesOf(lines)), FinishedAt: now,
+		PolicyVersion: admission.PolicyAtAdmission, Events: events, Totals: totals,
+		FirstFailureStage: p.FirstFailureStage, FirstFailureAt: p.FirstFailureAt,
+	}
+}
+
+func outcomesOf(lines []StageLine) []stages.Outcome {
+	outcomes := make([]stages.Outcome, 0, len(lines))
+	for _, line := range lines {
+		outcomes = append(outcomes, line.Outcome)
+	}
+	return outcomes
 }
 
 type Header struct {

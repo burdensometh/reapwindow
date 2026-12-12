@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,9 +29,16 @@ type job struct {
 	changed         chan struct{}
 	outcomes        chan stageResult
 	cancelRequested bool
-	failed          bool
-	terminal        *settlement.Receipt
-	publishError    string
+	// stopGate closes the first time a stage fails under failure_mode "stop".
+	// It is distinct from ctx: ctx cancellation also signals user cancellation
+	// and terminates running workers, while the gate only prevents unlaunched
+	// stages from starting so in-flight stages can settle naturally.
+	stopGate      chan struct{}
+	stopOnce      sync.Once
+	firstFailure  string
+	firstFailedAt time.Time
+	terminal      *settlement.Receipt
+	publishError  string
 }
 
 type running struct {
@@ -53,9 +61,39 @@ func newJob(e *Engine, a settlement.Admission) *job {
 		engine: e, admission: a, ctx: ctx, stop: stop, graph: stages.NewGraph(a.Spec),
 		live: make(map[string]*running), lines: make(map[string]settlement.StageLine),
 		outcomes: make(chan stageResult, len(a.Spec.Stages)), changed: make(chan struct{}),
+		stopGate: make(chan struct{}),
 	}
 	j.event("", "admitted", "", "")
 	return j
+}
+
+// failFast reports whether this run stops scheduling after a stage failure.
+func (j *job) failFast() bool {
+	return j.admission.Spec.FailureMode == "stop"
+}
+
+// stopScheduling closes the fail-fast gate. Callers hold j.mu.
+func (j *job) stopScheduling() {
+	j.stopOnce.Do(func() { close(j.stopGate) })
+}
+
+func (j *job) schedulingStopped() bool {
+	select {
+	case <-j.stopGate:
+		return true
+	default:
+		return false
+	}
+}
+
+// stillReserved reports whether a reserved stage remains launchable. The
+// scheduler can flip a Starting node to Canceled while its goroutine is
+// blocked on a shared slot; that transition is the authoritative stop signal.
+func (j *job) stillReserved(key string) bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	state, ok := j.graph.State(key)
+	return ok && state.Status == stages.Starting
 }
 
 func (j *job) event(stage, kind string, status stages.Status, detail string) {
@@ -98,6 +136,7 @@ func (j *job) run() {
 	for {
 		j.mu.Lock()
 		j.schedule()
+		j.checkpoint()
 		done := j.graph.Done()
 		j.mu.Unlock()
 		if done {
@@ -114,19 +153,31 @@ func (j *job) run() {
 	j.publish()
 }
 
+const (
+	stopSchedulingReason = "failure mode stopped scheduling"
+	canceledByFailure    = "stopped before worker started: " + stopSchedulingReason
+)
+
 func (j *job) schedule() {
 	now := time.Now().UTC()
 	for _, change := range j.graph.Propagate(now) {
 		j.event(change.Key, "predecessor_blocked", change.To, "")
 	}
-	if j.ctx.Err() != nil || j.failed && j.admission.Spec.FailureMode == "stop" {
-		reason := "run canceled"
-		if j.ctx.Err() == nil {
-			reason = "failure mode stopped scheduling"
+
+	// User cancellation stops everything, including running workers.
+	if j.ctx.Err() != nil {
+		for _, change := range j.graph.CancelPending("run canceled", now) {
+			j.event(change.Key, "stage_skipped", change.To, "run canceled")
 		}
-		for _, change := range j.graph.CancelPending(reason, now) {
-			j.event(change.Key, "stage_skipped", change.To, reason)
-		}
+		return
+	}
+
+	// Fail-fast: once the first failure is confirmed, no stage that has not
+	// actually launched may start. Reserved stages still waiting on a shared
+	// slot are canceled together with the pending ones, each carrying the
+	// identity of the stages blocking it.
+	if j.failFast() && j.schedulingStopped() {
+		j.skipUnlaunched(now)
 		return
 	}
 
@@ -142,6 +193,25 @@ func (j *job) schedule() {
 	}
 }
 
+// skipUnlaunched cancels every pending or reserved-but-unlaunched stage and
+// records the predecessor chain that blocks it. Callers hold j.mu.
+func (j *job) skipUnlaunched(now time.Time) {
+	for _, change := range j.graph.CancelPending(stopSchedulingReason, now) {
+		blockers := j.graph.Blockers(change.Key)
+		roots := j.graph.FailureRoots(change.Key)
+		reason := stopSchedulingReason
+		if len(roots) > 0 {
+			reason = "upstream stage failed: " + strings.Join(roots, ",")
+		}
+		if out, ok := j.graph.State(change.Key); ok {
+			out.Reason = reason
+			out.BlockedBy = blockers
+			j.graph.SetOutcome(out)
+		}
+		j.event(change.Key, "stage_skipped", change.To, reason)
+	}
+}
+
 func (j *job) material(key string) []byte {
 	if key == "" {
 		return nil
@@ -152,6 +222,15 @@ func (j *job) material(key string) []byte {
 func (j *job) complete(result stageResult) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+
+	// A reserved stage can be canceled while still queued for a shared slot.
+	// Its goroutine then returns without ever launching a worker; the graph
+	// already carries the authoritative skipped outcome, so drop the result.
+	if state, ok := j.graph.State(result.key); ok && state.Status == stages.Canceled {
+		delete(j.live, result.key)
+		return
+	}
+
 	if err := j.graph.Finish(result.key, result.status, result.reason, time.Now().UTC()); err != nil {
 		log.Printf("run %s: %v", j.admission.ID, err)
 		return
@@ -165,12 +244,30 @@ func (j *job) complete(result stageResult) {
 	}
 
 	if result.status == stages.Failed || result.status == stages.TimedOut {
-		j.failed = true
+		if j.firstFailure == "" {
+			j.firstFailure = result.key
+			if !outcome.FinishedAt.IsZero() {
+				j.firstFailedAt = outcome.FinishedAt
+			} else {
+				j.firstFailedAt = time.Now().UTC()
+			}
+		}
+		if j.failFast() {
+			j.stopScheduling()
+		}
 	}
 	j.event(result.key, "stage_closed", result.status, result.reason)
+	j.checkpoint()
+}
+
+// checkpoint persists the current stage lines and events. The run loop also
+// calls this after scheduling, so skips and failure-order events are durable
+// even if the service stops before another stage closes.
+func (j *job) checkpoint() {
 	checkpoint := settlement.Checkpoint{
 		Version: settlement.Version, ID: j.admission.ID, At: time.Now().UTC(),
 		Stages: j.stageLines(false), Events: slices.Clone(j.events),
+		FirstFailureStage: j.firstFailure, FirstFailureAt: j.firstFailedAt,
 	}
 	if err := j.engine.ledger.SaveProgress(checkpoint); err != nil {
 		log.Printf("run %s: save progress: %v", j.admission.ID, err)
@@ -208,6 +305,7 @@ func (j *job) publish() {
 		Version: settlement.Version, Admission: j.admission,
 		FinishedAt: time.Now().UTC(), Status: status, PolicyVersion: policy.Version,
 		Stages: lines, Totals: totals, Events: slices.Clone(j.events),
+		FirstFailureStage: j.firstFailure, FirstFailureAt: j.firstFailedAt,
 	}
 	j.mu.Unlock()
 

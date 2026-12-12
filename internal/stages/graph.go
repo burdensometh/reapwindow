@@ -84,6 +84,19 @@ func (g *Graph) State(key string) (Outcome, bool) {
 	return cloneOutcome(g.nodes[idx].outcome), true
 }
 
+// SetOutcome stores explanatory fields (reason, blockers) on an existing node
+// without changing its state machine status.
+func (g *Graph) SetOutcome(out Outcome) bool {
+	idx, ok := g.positions[out.Key]
+	if !ok {
+		return false
+	}
+	status := g.nodes[idx].outcome.Status
+	g.nodes[idx].outcome = out
+	g.nodes[idx].outcome.Status = status
+	return true
+}
+
 func (g *Graph) Outcomes() []Outcome {
 	result := make([]Outcome, 0, len(g.nodes))
 	for _, node := range g.nodes {
@@ -220,17 +233,29 @@ func (g *Graph) Propagate(now time.Time) []Transition {
 	}
 }
 
+// CancelPending marks every stage that never acquired a process slot. A
+// reserved (Starting) stage has not launched its worker yet, so fail-fast
+// scheduling stops it alongside the still-pending stages.
 func (g *Graph) CancelPending(reason string, now time.Time) []Transition {
+	return g.cancelStates(reason, now, Pending, Starting)
+}
+
+func (g *Graph) cancelStates(reason string, now time.Time, states ...Status) []Transition {
+	wanted := make(map[Status]bool, len(states))
+	for _, state := range states {
+		wanted[state] = true
+	}
 	var changes []Transition
 	for i := range g.nodes {
 		n := &g.nodes[i]
-		if n.outcome.Status != Pending {
+		if !wanted[n.outcome.Status] {
 			continue
 		}
+		from := n.outcome.Status
 		n.outcome.Status = Canceled
 		n.outcome.Reason = reason
 		n.outcome.FinishedAt = now
-		changes = append(changes, Transition{n.spec.Key, Pending, Canceled})
+		changes = append(changes, Transition{n.spec.Key, from, Canceled})
 	}
 	return changes
 }
@@ -243,6 +268,54 @@ func (g *Graph) Busy() int {
 		}
 	}
 	return count
+}
+
+// Blockers reports the direct predecessors that can never satisfy this stage.
+// It is used to explain why a stage was skipped after fail-fast scheduling: the
+// chain reaches back through canceled and blocked predecessors to the stages
+// that actually failed or timed out.
+func (g *Graph) Blockers(key string) []string {
+	idx, ok := g.positions[key]
+	if !ok {
+		return nil
+	}
+	blockers := make([]string, 0)
+	for _, dep := range g.nodes[idx].spec.DependsOn {
+		state := g.nodes[g.positions[dep]].outcome.Status
+		if state.Terminal() && state != Succeeded {
+			blockers = append(blockers, dep)
+		}
+	}
+	slices.Sort(blockers)
+	return blockers
+}
+
+// FailureRoots traces the blocker chain back to its originating stages, i.e.
+// the failed or timed-out predecessors that triggered the skip.
+func (g *Graph) FailureRoots(key string) []string {
+	if _, ok := g.positions[key]; !ok {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var roots []string
+	var walk func(string)
+	walk = func(nodeKey string) {
+		for _, dep := range g.nodes[g.positions[nodeKey]].spec.DependsOn {
+			state := g.nodes[g.positions[dep]].outcome.Status
+			if !state.Terminal() || state == Succeeded || seen[dep] {
+				continue
+			}
+			seen[dep] = true
+			if state == Failed || state == TimedOut {
+				roots = append(roots, dep)
+			} else {
+				walk(dep)
+			}
+		}
+	}
+	walk(key)
+	slices.Sort(roots)
+	return roots
 }
 
 func (g *Graph) Done() bool {
