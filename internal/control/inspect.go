@@ -185,7 +185,9 @@ func (e *Engine) quote(w http.ResponseWriter, r *http.Request) error {
 	}
 	history := e.policies.History()
 	v := r.URL.Query().Get("version")
-	version := uint64(len(history))
+	// Default to the revision pinned when this run was admitted, so an
+	// unparameterized quote reproduces the applied charges line by line.
+	version := state.Admission.PolicyAtAdmission
 	if v != "" {
 		version, err = strconv.ParseUint(v, 10, 64)
 		if err != nil || version < 1 || version > uint64(len(history)) {

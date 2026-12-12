@@ -157,11 +157,6 @@ func (e *Engine) Submit(spec stages.Spec) (settlement.Admission, error) {
 	if err != nil {
 		return settlement.Admission{}, err
 	}
-	a := settlement.Admission{
-		Version: settlement.Version, ID: id, AcceptedAt: time.Now().UTC(),
-		Spec: spec, InputHash: spec.Fingerprint(),
-		PolicyAtAdmission: e.policies.Current().Version,
-	}
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -171,10 +166,19 @@ func (e *Engine) Submit(spec stages.Spec) (settlement.Admission, error) {
 	if e.active >= maxActive {
 		return settlement.Admission{}, ErrBusy
 	}
+	// Pin the policy revision that prices this whole run. Every later charge,
+	// live estimate and the terminal receipt resolve through this snapshot so a
+	// mid-run rate change cannot move an already admitted run.
+	policy := e.policies.Current()
+	a := settlement.Admission{
+		Version: settlement.Version, ID: id, AcceptedAt: time.Now().UTC(),
+		Spec: spec, InputHash: spec.Fingerprint(),
+		PolicyAtAdmission: policy.Version,
+	}
 	if err := e.ledger.Admit(a); err != nil {
 		return settlement.Admission{}, err
 	}
-	j := newJob(e, a)
+	j := newJob(e, a, policy)
 	e.runs[id] = j
 	e.active++
 	e.wg.Add(1)
@@ -210,6 +214,16 @@ func (e *Engine) lookup(id string) *job {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.runs[id]
+}
+
+// policyFor resolves the revision a run was priced under. The append-only
+// policy history keeps admission versions resolvable after restart; the
+// fallback only covers corrupted state and never silently upgrades charges.
+func (e *Engine) policyFor(version uint64) usage.Policy {
+	if p, ok := e.policies.Version(version); ok {
+		return p
+	}
+	return e.policies.Current()
 }
 
 func (e *Engine) jobs() []*job {

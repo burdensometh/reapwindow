@@ -58,6 +58,18 @@ func (p *Policies) Current() Policy {
 	return p.items[len(p.items)-1]
 }
 
+// Version resolves an immutable policy revision by its version number. Policy
+// history is append-only, so a version pinned at admission stays resolvable for
+// the lifetime of the ledger, including after a service restart.
+func (p *Policies) Version(version uint64) (Policy, bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if version < 1 || version > uint64(len(p.items)) {
+		return Policy{}, false
+	}
+	return p.items[version-1], true
+}
+
 func (p *Policies) History() []Policy {
 	p.mu.RLock()
 	defer p.mu.RUnlock()

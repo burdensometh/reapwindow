@@ -169,6 +169,10 @@ func Recovered(admission Admission, now time.Time) Receipt {
 				Reason:       "service stopped before terminal receipt",
 				MaterialFrom: spec.InputFrom,
 			},
+			// No process ever produced a charge; still stamp the pinned
+			// revision so every line item is explainable under the run's
+			// admission policy after a restart.
+			Charge: usage.Charge{PolicyVersion: admission.PolicyAtAdmission},
 		})
 	}
 	return Receipt{

@@ -142,7 +142,170 @@ def smoke(binary):
         print("REAPWINDOW_NATIVE_ROUND_TRIP_OK", flush=True)
 
 
+def wait_running(base, rid):
+    deadline = time.monotonic()+10
+    while time.monotonic() < deadline:
+        current = read(base, f"/v1/runs/{rid}")
+        if current["status"] == "running":
+            return current
+        time.sleep(.01)
+    raise AssertionError("run did not become observable while active")
+
+
+def price_of(rates, reading):
+    # Mirror usage.scale: q*rate + r*rate/unit with integer arithmetic.
+    def scale(value, rate, unit):
+        return value // unit * rate + (value % unit) * rate // unit
+
+    cpu = scale(reading["user_ns"] + reading["system_ns"], rates["cpu_units_per_ms"], 1_000_000)
+    read = scale(reading["read_bytes"], rates["read_units_per_kib"], 1024)
+    write = scale(reading["write_bytes"], rates["write_units_per_kib"], 1024)
+    return cpu, read, write, cpu + read + write
+
+
+def rate_pinning(binary):
+    with tempfile.TemporaryDirectory(prefix="reapwindow-pin-") as dirpath:
+        state = Path(dirpath)/"state"
+        v2 = {"cpu_units_per_ms": 11, "read_units_per_kib": 13, "write_units_per_kib": 17}
+        with serve(binary, state) as base:
+            policy = read(base, "/v1/policy")
+            assert policy["current"]["version"] == 1
+            v1 = policy["current"]["rates"]
+            # A long first stage and a short dependent stage finishing later let
+            # the rate change land while the same run is still in flight.
+            spec = {
+                "name": "pin-demo",
+                "parallel": 2,
+                "stages": [
+                    {"key": "long", "recipe": {"mode": "persist", "delay_ms": 1200,
+                                               "write_bytes": 65536, "marker": "long"}},
+                    {"key": "late", "depends_on": ["long"],
+                     "recipe": {"mode": "emit", "stdout_bytes": 256, "marker": "late"}},
+                ],
+            }
+            admission, _ = request(base, "/v1/runs", spec, method="POST", status=202)
+            rid = admission["id"]
+            assert admission["policy_at_admission"] == 1
+            live = wait_running(base, rid)
+
+            # Hot-swap the rates while the run is active.
+            changed, _ = request(base, "/v1/policy", v2, method="PUT")
+            assert changed["version"] == 2
+            assert read(base, "/v1/policy")["current"]["version"] == 2
+
+            # Live estimates stay on the pinned revision and carry the policy
+            # itself so charges can be recomputed by the client.
+            live = wait_running(base, rid)
+            assert live["policy_version"] == 1
+            assert live["policy"]["version"] == 1
+            assert live["policy"]["rates"] != v2
+            meter = read(base, f"/v1/runs/{rid}/meter")
+            assert all(row["charge"]["policy_version"] == 1 for row in meter["stages"])
+            for row in live["stages"]:
+                if row["outcome"]["status"] == "running":
+                    expected = price_of(live["policy"]["rates"], row["usage"])
+                    charge = row["charge"]
+                    assert (charge["cpu_units"], charge["read_units"],
+                            charge["write_units"], charge["total_units"]) == expected
+
+            receipt = close(base, rid)
+            assert receipt["status"] == "succeeded"
+            # Every line item, including stages that finished after the change,
+            # and the receipt header settle under the admission revision.
+            assert receipt["policy_version"] == 1
+            assert all(row["charge"]["policy_version"] == 1 for row in receipt["stages"])
+            recomputed_total = 0
+            for row in receipt["stages"]:
+                cpu, read_units, write_units, total = price_of(v1, row["usage"])
+                charge = row["charge"]
+                assert (charge["cpu_units"], charge["read_units"],
+                        charge["write_units"], charge["total_units"]) == (cpu, read_units, write_units, total)
+                recomputed_total += total
+            assert receipt["totals"]["charged_units"] == recomputed_total
+
+            # Default quote reproduces the applied charges; an explicit newer
+            # version stays available as a what-if comparison.
+            quote = read(base, f"/v1/runs/{rid}/quote")
+            assert quote["policy"]["version"] == 1
+            assert all(row["applied"] == row["quoted"] for row in quote["stages"])
+            newer = read(base, f"/v1/runs/{rid}/quote?version=2")
+            assert newer["policy"]["version"] == 2
+            assert any(row["applied"] != row["quoted"] for row in newer["stages"])
+
+            # A run admitted after the change is priced on the new revision.
+            new_id = submit(base, "nonzero.json")
+            new_receipt = close(base, new_id)
+            assert new_receipt["policy_version"] == 2
+            assert all(row["charge"]["policy_version"] == 2 for row in new_receipt["stages"])
+
+        # Reopen with the same state directory: old accounts keep their
+        # revisions and remain explainable from the append-only policy history.
+        with serve(binary, state) as base:
+            reopened = read(base, f"/v1/receipts/{rid}")
+            assert reopened == receipt
+            detail = read(base, f"/v1/runs/{rid}")
+            assert detail["durable"] and detail["policy_version"] == 1
+            assert detail["policy"]["version"] == 1
+            assert detail["policy"]["rates"] == v1
+            assert read(base, f"/v1/runs/{new_id}")["policy_version"] == 2
+            assert read(base, f"/v1/runs/{rid}/quote")["policy"]["version"] == 1
+        print("REAPWINDOW_NATIVE_RATE_PINNING_OK", flush=True)
+
+
+def recovery_keeps_admission_policy(binary):
+    with tempfile.TemporaryDirectory(prefix="reapwindow-recover-") as dirpath:
+        state = Path(dirpath)/"state"
+        proc = subprocess.Popen([str(binary), "serve", "-listen", "127.0.0.1:0",
+                                 "-state", str(state), "-poll", "250ms"],
+                                stdout=subprocess.PIPE)
+        try:
+            ready, _, _ = select.select([proc.stdout], [], [], 6)
+            assert ready, "listener did not start"
+            base = proc.stdout.readline().decode().strip().split()[1]
+            spec = {
+                "name": "interrupted-demo",
+                "stages": [
+                    {"key": "work", "recipe": {"mode": "persist", "delay_ms": 3000,
+                                               "write_bytes": 65536, "marker": "work"}},
+                ],
+            }
+            admission, _ = request(base, "/v1/runs", spec, method="POST", status=202)
+            rid = admission["id"]
+            wait_running(base, rid)
+            request(base, "/v1/policy",
+                    {"cpu_units_per_ms": 5, "read_units_per_kib": 5, "write_units_per_kib": 5},
+                    method="PUT")
+        finally:
+            # Hard stop leaves an admission record without a terminal receipt.
+            proc.kill()
+            proc.wait()
+            proc.stdout.close()
+
+        with serve(binary, state) as base:
+            recovered = read(base, f"/v1/receipts/{rid}")
+            assert recovered["status"] == "interrupted"
+            # The interrupted run keeps the revision it was admitted under.
+            assert recovered["policy_version"] == 1
+            assert recovered["admission"]["policy_at_admission"] == 1
+            line = recovered["stages"][0]
+            assert line["outcome"]["status"] == "interrupted"
+            assert line["charge"]["policy_version"] == 1
+            # Zero-valued charge fields are omitted by JSON encoding.
+            assert line["charge"].get("total_units", 0) == 0
+            # No valid I/O sample existed: origins stay explicit and the line
+            # remains explainable under the original (zero-charge) basis.
+            assert line["usage"].get("io_origin", "unavailable") in ("", "unavailable")
+            assert line["usage"].get("read_bytes", 0) == 0
+            assert line["usage"].get("write_bytes", 0) == 0
+            detail = read(base, f"/v1/runs/{rid}")
+            assert detail["policy"]["version"] == 1
+        print("REAPWINDOW_NATIVE_RECOVERY_POLICY_OK", flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", required=True, type=Path)
-    smoke(parser.parse_args().binary.resolve(strict=True))
+    binary = parser.parse_args().binary.resolve(strict=True)
+    smoke(binary)
+    rate_pinning(binary)
+    recovery_keeps_admission_policy(binary)

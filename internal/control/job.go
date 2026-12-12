@@ -17,8 +17,12 @@ import (
 type job struct {
 	engine    *Engine
 	admission settlement.Admission
-	ctx       context.Context
-	stop      context.CancelFunc
+	// policy is the immutable revision pinned when the run was admitted. All
+	// charges and live estimates for this job resolve through it, so a later
+	// rate change never reaches an already admitted run.
+	policy usage.Policy
+	ctx    context.Context
+	stop   context.CancelFunc
 
 	mu              sync.Mutex
 	graph           *stages.Graph
@@ -47,10 +51,10 @@ type stageResult struct {
 	artifact settlement.ArtifactPair
 }
 
-func newJob(e *Engine, a settlement.Admission) *job {
+func newJob(e *Engine, a settlement.Admission, p usage.Policy) *job {
 	ctx, stop := context.WithCancel(e.ctx)
 	j := &job{
-		engine: e, admission: a, ctx: ctx, stop: stop, graph: stages.NewGraph(a.Spec),
+		engine: e, admission: a, policy: p, ctx: ctx, stop: stop, graph: stages.NewGraph(a.Spec),
 		live: make(map[string]*running), lines: make(map[string]settlement.StageLine),
 		outcomes: make(chan stageResult, len(a.Spec.Stages)), changed: make(chan struct{}),
 	}
@@ -158,7 +162,7 @@ func (j *job) complete(result stageResult) {
 	}
 	delete(j.live, result.key)
 	outcome, _ := j.graph.State(result.key)
-	charge := j.engine.policies.Current().Price(result.usage)
+	charge := j.policy.Price(result.usage)
 	j.lines[result.key] = settlement.StageLine{
 		Outcome: outcome, Usage: result.usage, Charge: charge,
 		Output: result.output, Artifact: result.artifact,
@@ -187,7 +191,13 @@ func (j *job) stageLines(observe bool) []settlement.StageLine {
 		if live, ok := j.live[state.Key]; ok && observe {
 			line.Usage = live.observer.Read()
 			line.Output = live.collector.Snapshot()
-			line.Charge = j.engine.policies.Current().Price(line.Usage)
+			line.Charge = j.policy.Price(line.Usage)
+		}
+		// Stages that never started a process carry no usage and never went
+		// through pricing; stamp the pinned version anyway so every line item
+		// identifies the revision it was (or would be) settled under.
+		if line.Charge.PolicyVersion == 0 {
+			line.Charge.PolicyVersion = j.policy.Version
 		}
 		lines = append(lines, line)
 	}
@@ -196,7 +206,7 @@ func (j *job) stageLines(observe bool) []settlement.StageLine {
 
 func (j *job) publish() {
 	j.mu.Lock()
-	policy := j.engine.policies.Current()
+	policy := j.policy
 	lines := j.stageLines(false)
 	var totals usage.Totals
 	for _, line := range lines {
@@ -254,6 +264,7 @@ type View struct {
 	Durable         bool                   `json:"durable"`
 	FinishedAt      *time.Time             `json:"finished_at,omitempty"`
 	PolicyVersion   uint64                 `json:"policy_version"`
+	Policy          *usage.Policy          `json:"policy,omitempty"`
 	Stages          []settlement.StageLine `json:"stages"`
 	Totals          usage.Totals           `json:"totals"`
 	LastEvent       uint64                 `json:"last_event"`
@@ -265,7 +276,7 @@ func (j *job) view() View {
 	defer j.mu.Unlock()
 
 	if j.terminal != nil {
-		v := finalView(*j.terminal)
+		v := j.engine.finalView(*j.terminal)
 		v.CancelRequested = j.cancelRequested
 		return v
 	}
@@ -275,17 +286,19 @@ func (j *job) view() View {
 	for _, line := range lines {
 		totals.Apply(line.Usage, line.Charge)
 	}
+	policy := j.policy
 	return View{
 		Admission: j.admission, Status: stages.Running,
-		CancelRequested: j.cancelRequested, PolicyVersion: j.engine.policies.Current().Version,
+		CancelRequested: j.cancelRequested, PolicyVersion: policy.Version, Policy: &policy,
 		Stages: lines, Totals: totals, LastEvent: uint64(len(j.events)), Error: j.publishError,
 	}
 }
 
-func finalView(r settlement.Receipt) View {
+func (e *Engine) finalView(r settlement.Receipt) View {
+	policy := e.policyFor(r.PolicyVersion)
 	return View{
 		Admission: r.Admission, Status: r.Status, Durable: true,
-		FinishedAt: &r.FinishedAt, PolicyVersion: r.PolicyVersion,
+		FinishedAt: &r.FinishedAt, PolicyVersion: r.PolicyVersion, Policy: &policy,
 		Stages: r.Stages, Totals: r.Totals, LastEvent: uint64(len(r.Events)),
 	}
 }

@@ -112,7 +112,7 @@ func (e *Engine) viewByID(id string) (View, error) {
 	if err != nil {
 		return View{}, err
 	}
-	return finalView(r), nil
+	return e.finalView(r), nil
 }
 
 func (e *Engine) runDetail(w http.ResponseWriter, r *http.Request) error {
