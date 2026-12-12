@@ -160,22 +160,67 @@ func (r Receipt) Stage(key string) (StageLine, bool) {
 	return r.Stages[i], true
 }
 
-func Recovered(admission Admission, now time.Time) Receipt {
+// Recovered closes a run the service stopped before a terminal receipt,
+// using only durable evidence: the last saved checkpoint and the set of
+// stages that left a workspace behind. A stage with a recorded terminal
+// outcome keeps its result, usage, charge and retained output. A stage
+// provably in flight is interrupted; a stage without any durable trace of
+// starting is canceled. Recovery never executes the admitted work again.
+func Recovered(admission Admission, progress *Checkpoint, started map[string]bool, now time.Time) Receipt {
+	var lines map[string]StageLine
+	var events []Event
+	if progress != nil {
+		lines = make(map[string]StageLine, len(progress.Stages))
+		for _, line := range progress.Stages {
+			lines[line.Outcome.Key] = line
+		}
+		events = slices.Clone(progress.Events)
+	}
+
 	states := make([]StageLine, 0, len(admission.Spec.Stages))
-	for _, spec := range admission.Spec.Stages {
-		states = append(states, StageLine{
-			Outcome: stages.Outcome{
-				Key: spec.Key, Status: stages.Interrupted, FinishedAt: now,
-				Reason:       "service stopped before terminal receipt",
-				MaterialFrom: spec.InputFrom,
-			},
+	outcomes := make([]stages.Outcome, 0, len(admission.Spec.Stages))
+	seq := uint64(len(events))
+	closeStage := func(spec stages.Stage, status stages.Status, reason string) StageLine {
+		seq++
+		events = append(events, Event{
+			Seq: seq, At: now, Stage: spec.Key,
+			Kind: "stage_recovered", Status: status, Detail: reason,
 		})
+		return StageLine{Outcome: stages.Outcome{
+			Key: spec.Key, Status: status, FinishedAt: now,
+			Reason: reason, MaterialFrom: spec.InputFrom,
+		}}
 	}
-	return Receipt{
+	for _, spec := range admission.Spec.Stages {
+		line, recorded := lines[spec.Key]
+		switch {
+		case recorded && line.Outcome.Status.Terminal():
+			// Finished with durable records: keep result, usage and output.
+		case (recorded && line.Outcome.Status != stages.Pending) || started[spec.Key]:
+			line = closeStage(spec, stages.Interrupted, "service stopped before stage finished")
+		default:
+			line = closeStage(spec, stages.Canceled, "service stopped before stage started")
+		}
+		states = append(states, line)
+		outcomes = append(outcomes, line.Outcome)
+	}
+
+	status := stages.Result(outcomes)
+	seq++
+	events = append(events, Event{
+		Seq: seq, At: now, Kind: "recovered", Status: status,
+		Detail: "run closed from durable records after service restart",
+	})
+
+	receipt := Receipt{
 		Version: Version, Admission: admission, Stages: states,
-		Status: stages.Interrupted, FinishedAt: now, PolicyVersion: admission.PolicyAtAdmission,
-		Events: []Event{{Seq: 1, Kind: "recovered", At: now, Status: stages.Interrupted}},
+		Status: status, FinishedAt: now, PolicyVersion: admission.PolicyAtAdmission,
+		Events: events,
 	}
+	for _, line := range states {
+		receipt.Totals.Apply(line.Usage, line.Charge)
+	}
+	return receipt
 }
 
 type Header struct {

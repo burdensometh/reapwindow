@@ -29,6 +29,28 @@ func (l *Ledger) ReleaseWork(id string) error {
 	return os.RemoveAll(filepath.Join(l.root, "work", id))
 }
 
+// StartedStages reports the stage keys that left a private workspace behind,
+// which is durable evidence the stage began before the service stopped.
+func (l *Ledger) StartedStages(id string) (map[string]bool, error) {
+	if !ValidID(id) {
+		return nil, os.ErrNotExist
+	}
+	entries, err := os.ReadDir(filepath.Join(l.root, "work", id))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	started := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() && stages.ValidKey(entry.Name()) {
+			started[entry.Name()] = true
+		}
+	}
+	return started, nil
+}
+
 func (l *Ledger) artifactPath(id, key string, stream drain.Stream) (string, error) {
 	if !ValidID(id) || !stages.ValidKey(key) || !stream.Valid() {
 		return "", os.ErrNotExist

@@ -270,19 +270,35 @@ func (l *Ledger) SavePolicy(p []usage.Policy) error {
 	return writeJSON(l.policyPath(), p)
 }
 
+// Recover closes the runs a previous service lifetime left open. Each run
+// is settled from its durable checkpoint and workspace traces only; admitted
+// work is never executed again. Runs that already have a terminal receipt
+// are skipped by OpenAdmissions, so repeating recovery changes nothing and
+// leaves a single closing record per run.
 func (l *Ledger) Recover() (int, error) {
 	open, err := l.OpenAdmissions()
 	if err != nil {
 		return 0, err
 	}
 	for i, a := range open {
-		r := Recovered(a, time.Now().UTC())
-		if err := l.Publish(r); err != nil {
+		// A missing or unreadable checkpoint only means there is no
+		// usable evidence; the run is still closed conservatively.
+		var progress *Checkpoint
+		if p, err := l.LoadProgress(a.ID); err == nil {
+			progress = &p
+		}
+		started, err := l.StartedStages(a.ID)
+		if err != nil {
+			return i, err
+		}
+		if err := l.Publish(Recovered(a, progress, started, time.Now().UTC())); err != nil {
 			return i, err
 		}
 		if err := l.ClearAdmission(a.ID); err != nil {
 			return i, err
 		}
+		// Scratch workspaces have no consumers once the run is closed.
+		_ = l.ReleaseWork(a.ID)
 	}
 	return len(open), nil
 }
